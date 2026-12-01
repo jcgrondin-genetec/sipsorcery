@@ -86,7 +86,7 @@ namespace SIPSorcery.SoftPhone
                     if (m_sipSocketsNode != null)
                     {
                         // Set up the SIP channels based on the app.config file.
-                        List<SIPChannel> sipChannels = SIPTransportConfig.ParseSIPChannelsNode(m_sipSocketsNode);
+                        List<ISIPChannel> sipChannels = SIPTransportConfig.ParseSIPChannelsNode(m_sipSocketsNode);
                         if (sipChannels?.Count > 0)
                         {
                             SIPTransport.AddSIPChannel(sipChannels);
@@ -119,7 +119,7 @@ namespace SIPSorcery.SoftPhone
                             tcpChannel = new SIPTCPChannel(new IPEndPoint(IPAddress.Any, 0));
                         }
 
-                        SIPTransport.AddSIPChannel(new List<SIPChannel> { udpChannel, tcpChannel });
+                        SIPTransport.AddSIPChannel(new List<ISIPChannel> { udpChannel, tcpChannel });
                     }
                 });
 

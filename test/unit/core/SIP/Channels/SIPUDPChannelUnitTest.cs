@@ -64,7 +64,7 @@ namespace SIPSorcery.SIP.UnitTests
             TaskCompletionSource<bool> gotMessage = new TaskCompletionSource<bool>();
             SIPEndPoint receivedFromEP = null;
             SIPEndPoint receivedOnEP = null;
-            udpChan2.SIPMessageReceived = (SIPChannel sipChannel, SIPEndPoint localSIPEndPoint, SIPEndPoint remoteEndPoint, byte[] buffer) =>
+            udpChan2.SIPMessageReceived = (ISIPChannel sipChannel, SIPEndPoint localSIPEndPoint, SIPEndPoint remoteEndPoint, byte[] buffer) =>
             {
                 logger.LogDebug("SIP message received from {remoteEndPoint}.", remoteEndPoint);
                 logger.LogDebug("SIP message received on {localSIPEndPoint}.", localSIPEndPoint);
