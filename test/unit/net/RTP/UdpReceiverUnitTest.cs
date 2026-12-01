@@ -1,4 +1,4 @@
-//-----------------------------------------------------------------------------
+﻿//-----------------------------------------------------------------------------
 // Filename: UdpReceiverUnitTest.cs
 //
 // Description: Unit tests for the UdpReceiver class, specifically verifying
@@ -16,11 +16,13 @@
 //-----------------------------------------------------------------------------
 
 using System;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using SIPSorcery.UnitTests;
 using Xunit;
 
 namespace SIPSorcery.Net.UnitTests
@@ -43,15 +45,26 @@ namespace SIPSorcery.Net.UnitTests
         [Fact]
         public async Task CloseWhileReceivingDoesNotThrowUnobservedException()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             AggregateException capturedException = null;
 
+            // Only capture (and observe) unobserved-task exceptions whose stack trace
+            // mentions UdpReceiver. The TaskScheduler.UnobservedTaskException event is
+            // process-global, so without a filter this handler also picks up Task leaks
+            // from any other test running in parallel — which made this test fail
+            // sporadically. Exceptions from other sources are intentionally left
+            // unobserved so their owning tests still see them.
             EventHandler<UnobservedTaskExceptionEventArgs> handler = (s, e) =>
             {
-                capturedException = e.Observed ? null : e.Exception;
-                e.SetObserved();
+                bool fromUdpReceiver = e.Exception.InnerExceptions
+                    .Any(ex => ex.StackTrace?.Contains(nameof(UdpReceiver)) == true);
+                if (fromUdpReceiver)
+                {
+                    capturedException = e.Exception;
+                    e.SetObserved();
+                }
             };
 
             TaskScheduler.UnobservedTaskException += handler;
@@ -95,8 +108,8 @@ namespace SIPSorcery.Net.UnitTests
         [Fact]
         public void CloseFiresOnClosedEvent()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -115,14 +128,94 @@ namespace SIPSorcery.Net.UnitTests
         }
 
         /// <summary>
+        /// RTPChannel.Send calls BeginReceiveFrom from the sending thread whenever the receive looks stopped. A receive
+        /// that completed used to clear its running flag before re-arming, and a sender that called in between posted a
+        /// second receive. The two then shared the receive buffer for the rest of the session, overwriting each other's
+        /// datagrams: corrupted and duplicated packets, which on an SRTP session fail authentication or replay checks.
+        /// Here a thread calls BeginReceiveFrom without pause while datagrams arrive; packets are handled one at a
+        /// time and each one arrives once, intact.
+        /// </summary>
+        [Fact]
+        public void BeginReceiveFromOtherThreadsKeepsOneReceive()
+        {
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
+
+            const int count = 4000;
+            const int size = 200;
+
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.ReceiveBufferSize = 1024 * 1024;
+            socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            var receiver = new UdpReceiver(socket);
+
+            int inCallback = 0, overlapped = 0, corrupt = 0, received = 0;
+            var seen = new bool[count];
+            int duplicates = 0;
+            var done = new ManualResetEventSlim();
+            receiver.OnPacketReceived += (_, _, _, packet) =>
+            {
+                if (Interlocked.Increment(ref inCallback) > 1) { Interlocked.Increment(ref overlapped); }
+                try
+                {
+                    int n = BitConverter.ToInt32(packet, 0);
+                    bool intact = packet.Length == size && n >= 0 && n < count;
+                    for (int i = 4; intact && i < size; i++) { intact = packet[i] == (byte)(n + i); }
+                    if (!intact) { Interlocked.Increment(ref corrupt); }
+                    else
+                    {
+                        lock (seen)
+                        {
+                            if (seen[n]) { duplicates++; }
+                            seen[n] = true;
+                        }
+                    }
+                    if (Interlocked.Increment(ref received) >= count) { done.Set(); }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref inCallback);
+                }
+            };
+            receiver.BeginReceiveFrom();
+
+            using var stop = new CancellationTokenSource();
+            var hammer = new Thread(() => { while (!stop.IsCancellationRequested) { receiver.BeginReceiveFrom(); } }) { IsBackground = true };
+            hammer.Start();
+
+            using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            var dst = (IPEndPoint)socket.LocalEndPoint;
+            var buffer = new byte[size];
+            for (int n = 0; n < count; n++)
+            {
+                BitConverter.GetBytes(n).CopyTo(buffer, 0);
+                for (int i = 4; i < size; i++) { buffer[i] = (byte)(n + i); }
+                sender.SendTo(buffer, dst);
+                // Spaced out, so most arrive on a fresh asynchronous receive rather than the drain loop.
+                if (n % 4 == 0) { Thread.Sleep(0); }
+            }
+
+            done.Wait(TimeSpan.FromSeconds(10));
+            stop.Cancel();
+            hammer.Join();
+            receiver.Close(null);
+
+            Assert.Equal(0, overlapped);
+            Assert.Equal(0, corrupt);
+            Assert.Equal(0, duplicates);
+
+            logger.LogDebug("-----------------------------------------");
+        }
+
+        /// <summary>
         /// Verifies that calling Close multiple times only fires OnClosed once
         /// and does not throw.
         /// </summary>
         [Fact]
         public void DoubleCloseDoesNotThrow()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));

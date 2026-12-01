@@ -8,8 +8,11 @@
 // rj2
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Security.Cryptography;
 using System.Text;
+using Polyfills;
 
 namespace SIPSorcery.Net
 {
@@ -40,7 +43,8 @@ namespace SIPSorcery.Net
     /// </summary>
     public class SDPSecurityDescription
     {
-        public const string CRYPTO_ATTRIBUE_PREFIX = "a=crypto:";
+        public const string CRYPTO_ATTRIBUTE_NAME = "crypto";
+        public const string CRYPTO_ATTRIBUE_PREFIX = $"a={CRYPTO_ATTRIBUTE_NAME}:";
         private static readonly char[] WHITE_SPACES = new char[] { ' ', '\t' };
         private const char SEMI_COLON = ';';
         private const string COLON = ":";
@@ -63,20 +67,9 @@ namespace SIPSorcery.Net
             AES_CM_256_HMAC_SHA1_80, //https://tools.ietf.org/html/rfc6188
             AES_CM_256_HMAC_SHA1_32 //https://tools.ietf.org/html/rfc6188
         }
-        private static readonly Dictionary<string, CryptoSuites> s_cryptoSuiteLookup = CreateCryptoSuiteLookup();
-        private static Dictionary<string, CryptoSuites> CreateCryptoSuiteLookup()
-        {
-            var values = Enum.GetValues(typeof(CryptoSuites));
-            var lookup = new Dictionary<string, CryptoSuites>(values.Length - 1, StringComparer.Ordinal);
-            foreach (CryptoSuites cs in values)
-            {
-                if (cs != CryptoSuites.unknown)
-                {
-                    lookup[cs.ToString()] = cs;
-                }
-            }
-            return lookup;
-        }
+
+        private static readonly string[] s_cryptoSuiteNames = Enum.GetNames(typeof(CryptoSuites));
+
         public class KeyParameter
         {
             private const string COLON = ":";
@@ -165,9 +158,16 @@ namespace SIPSorcery.Net
                     }
 
                     this.m_lifeTime = value;
-                    this.m_sLifeTime = $"2^{i}";
+                    this.m_sLifeTime = s_lifeTimeStrings[i] ??= $"2^{i}";
                 }
             }
+
+            /// <summary>
+            /// Formatted "2^n" lifetime strings indexed by exponent. Entries are created on first use and shared
+            /// so that parsing key parameters with a lifetime does not allocate a new string each time.
+            /// </summary>
+            private static readonly string[] s_lifeTimeStrings = new string[64];
+
             private string m_sLifeTime = null;
             public string LifeTimeString
             {
@@ -177,7 +177,7 @@ namespace SIPSorcery.Net
                 }
                 set
                 {
-                    if (!TryParseLifeTimeString(value, out ulong lifeTime))
+                    if (!TryParseLifeTimeString(value.AsSpan(), out var lifeTime))
                     {
                         throw new ArgumentException("LifeTimeString must be in format '2^n' where n is a positive integer", "LifeTimeString");
                     }
@@ -229,56 +229,130 @@ namespace SIPSorcery.Net
 
             public override string ToString()
             {
-                string s = KEY_METHOD + COLON + this.KeySaltBase64;
+                var builder = new StringBuilder();
+                WriteString(builder);
+                return builder.ToString();
+            }
+
+            public void WriteString(StringBuilder builder)
+            {
+                builder.Append(KEY_METHOD + COLON).Append(this.KeySaltBase64);
                 if (!string.IsNullOrWhiteSpace(this.LifeTimeString))
                 {
-                    s += PIPE + this.LifeTimeString;
+                    builder.Append(PIPE).Append(this.LifeTimeString);
                 }
                 else if (this.LifeTime > 0)
                 {
-                    s += PIPE + this.LifeTime;
+                    builder.Append(PIPE).Append(this.LifeTime);
                 }
 
                 if (this.MkiLength > 0 && this.MkiValue > 0)
                 {
-                    s += PIPE + this.MkiValue + COLON + this.MkiLength;
+                    builder.Append(PIPE).Append(this.MkiValue).Append(COLON).Append(this.MkiLength);
                 }
-
-                return s;
             }
 
             public static KeyParameter Parse(string keyParamString, CryptoSuites cryptoSuite = CryptoSuites.AES_CM_128_HMAC_SHA1_80)
             {
                 if (!TryParse(keyParamString, out var keyParam, cryptoSuite))
                 {
-                    throw new FormatException($"keyParam '{keyParamString}' is not recognized as a valid KEY_PARAM ");
+                    throw new FormatException($"{nameof(keyParamString)} '{keyParamString}' is not recognized as a valid KEY_PARAM ");
                 }
                 return keyParam;
             }
 
             public static bool TryParse(string keyParamString, out KeyParameter keyParam, CryptoSuites cryptoSuite = CryptoSuites.AES_CM_128_HMAC_SHA1_80)
+                => TryParse(keyParamString.AsSpan(), out keyParam, cryptoSuite);
+
+            public static bool TryParse(ReadOnlySpan<char> keyParamText, out KeyParameter keyParam, CryptoSuites cryptoSuite = CryptoSuites.AES_CM_128_HMAC_SHA1_80)
             {
                 keyParam = null;
 
-                if (!string.IsNullOrWhiteSpace(keyParamString))
+                static bool CheckValidKeyInfoCharacters(ReadOnlySpan<char> keyInfo)
                 {
-                    string p = keyParamString.Trim();
-                    if (p.StartsWith(KEY_METHOD))
+                    foreach (var c in keyInfo)
                     {
-                        string sKeyMethod = KEY_METHOD;
-                        int poscln = p.IndexOf(COLON);
-                        if (poscln == sKeyMethod.Length)
+                        if (c is < (char)0x21 or > (char)0x7e)
                         {
-                            string sKeyInfo = p.Substring(poscln + 1);
-                            if (!sKeyInfo.Contains(";"))
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+
+                static bool ParseKeyInfo(ReadOnlySpan<char> keyInfo, out ReadOnlySpan<char> mkiValue, out ReadOnlySpan<char> mkiLen, out ReadOnlySpan<char> lifeTimeString, out ReadOnlySpan<char> base64KeySalt)
+                {
+                    mkiValue = default;
+                    mkiLen = default;
+                    lifeTimeString = default;
+                    base64KeySalt = default;
+                    // The Base64 portion contains concatenated key and salt; its length depends on the suite.
+                    var pospipe1 = keyInfo.IndexOf(PIPE);
+                    if (pospipe1 > 0)
+                    {
+                        base64KeySalt = keyInfo.Slice(0, pospipe1);
+                        //find lifetime and mki
+                        //both may be omitted, but mki is recognized by a colon
+                        //usually lifetime comes before mki, if specified
+                        var afterFirstPipe = pospipe1 + 1;
+                        var keyInfoTail = keyInfo.Slice(afterFirstPipe);
+                        var relativeColon = keyInfoTail.IndexOf(COLON);
+                        var relativePipe = keyInfoTail.IndexOf(PIPE);
+                        var posclnmki = relativeColon == -1 ? -1 : afterFirstPipe + relativeColon;
+                        var pospipe2 = relativePipe == -1 ? -1 : afterFirstPipe + relativePipe;
+
+                        if (posclnmki > 0 && pospipe2 < 0)
+                        {
+                            mkiValue = keyInfo.Slice(pospipe1 + 1, posclnmki - pospipe1 - 1);
+                            mkiLen = keyInfo.Slice(posclnmki + 1);
+                        }
+                        else if (posclnmki > 0 && pospipe2 < posclnmki)
+                        {
+                            lifeTimeString = keyInfo.Slice(pospipe1 + 1, pospipe2 - pospipe1 - 1);
+                            mkiValue = keyInfo.Slice(pospipe2 + 1, posclnmki - pospipe2 - 1);
+                            mkiLen = keyInfo.Slice(posclnmki + 1);
+                        }
+                        else if (posclnmki > 0 && pospipe2 > posclnmki)
+                        {
+                            mkiValue = keyInfo.Slice(pospipe1 + 1, posclnmki - pospipe1 - 1);
+                            mkiLen = keyInfo.Slice(posclnmki + 1, pospipe2 - posclnmki - 1);
+                            lifeTimeString = keyInfo.Slice(pospipe2 + 1);
+                        }
+                        else if (posclnmki < 0 && pospipe2 < 0)
+                        {
+                            lifeTimeString = keyInfo.Slice(pospipe1 + 1);
+                        }
+                        else if (posclnmki < 0 && pospipe2 > 0)
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        base64KeySalt = keyInfo;
+                    }
+
+                    return true;
+                }
+
+                if (!keyParamText.IsWhiteSpace())
+                {
+                    var p = keyParamText.Trim();
+                    if (p.StartsWith(KEY_METHOD, StringComparison.Ordinal))
+                    {
+                        int poscln = p.IndexOf(COLON);
+                        if (poscln == KEY_METHOD.Length)
+                        {
+                            var sKeyInfo = p.Slice(poscln + 1);
+                            if (!sKeyInfo.Contains(SEMI_COLON))
                             {
-                                if ((!checkValidKeyInfoCharacters(sKeyInfo))
-                                    || (!parseKeyInfo(sKeyInfo, out var sMkiVal, out var sMkiLen, out var sLifeTime, out var sBase64KeySalt)))
+                                if ((!CheckValidKeyInfoCharacters(sKeyInfo))
+                                    || (!ParseKeyInfo(sKeyInfo, out var sMkiVal, out var sMkiLen, out var sLifeTime, out var sBase64KeySalt)))
                                 {
                                     return false;
                                 }
 
-                                if (!string.IsNullOrWhiteSpace(sBase64KeySalt))
+                                if (!sBase64KeySalt.IsWhiteSpace())
                                 {
                                     if (!parseKeySaltBase64(cryptoSuite, sBase64KeySalt, out var bKey, out var bSalt)
                                         || !IsValidKey(bKey)
@@ -294,10 +368,10 @@ namespace SIPSorcery.Net
                                     keyParam = new KeyParameter();
                                 }
 
-                                if (!string.IsNullOrWhiteSpace(sMkiVal) && !string.IsNullOrWhiteSpace(sMkiLen))
+                                if (!sMkiVal.IsWhiteSpace() && !sMkiLen.IsWhiteSpace())
                                 {
-                                    if (!uint.TryParse(sMkiVal, out uint mkiValue)
-                                        || !uint.TryParse(sMkiLen, out uint mkiLen)
+                                    if (!uint.TryParse(sMkiVal, out var mkiValue)
+                                        || !uint.TryParse(sMkiLen, out var mkiLen)
                                         || !(mkiLen > 0 && mkiLen <= 128))
                                     {
                                         keyParam = null;
@@ -308,11 +382,11 @@ namespace SIPSorcery.Net
                                     keyParam.MkiLength = mkiLen;
                                 }
 
-                                if (!string.IsNullOrWhiteSpace(sLifeTime))
+                                if (!sLifeTime.IsWhiteSpace())
                                 {
-                                    if (sLifeTime.Contains("^"))
+                                    if (sLifeTime.Contains('^'))
                                     {
-                                        if (!TryParseLifeTimeString(sLifeTime, out ulong lifeTime))
+                                        if (!TryParseLifeTimeString(sLifeTime, out var lifeTime))
                                         {
                                             keyParam = null;
                                             return false;
@@ -322,7 +396,7 @@ namespace SIPSorcery.Net
                                     }
                                     else
                                     {
-                                        if (!uint.TryParse(sLifeTime, out uint lifeTime)
+                                        if (!uint.TryParse(sLifeTime, out var lifeTime)
                                             || !IsValidLifeTime(lifeTime))
                                         {
                                             keyParam = null;
@@ -343,24 +417,13 @@ namespace SIPSorcery.Net
                 return false;
             }
 
-            private static bool parseKeySaltBase64(CryptoSuites cryptoSuite, string base64KeySalt, out byte[] key, out byte[] salt)
+            private static bool parseKeySaltBase64(CryptoSuites cryptoSuite, ReadOnlySpan<char> base64KeySalt, out byte[] key, out byte[] salt)
             {
                 key = null;
                 salt = null;
 
-                byte[] keysalt;
-                try
-                {
-                    keysalt = Convert.FromBase64String(base64KeySalt);
-                }
-                catch
-                {
-                    return false;
-                }
-
                 int keyLength = 0;
                 int saltLength = 0;
-                int saltOffset = 0;
 
                 switch (cryptoSuite)
                 {
@@ -369,7 +432,6 @@ namespace SIPSorcery.Net
                     case CryptoSuites.F8_128_HMAC_SHA1_80:
                     case CryptoSuites.AEAD_AES_128_GCM:
                         keyLength = 128 / 8;
-                        saltOffset = 128 / 8;
                         saltLength = (cryptoSuite == CryptoSuites.AEAD_AES_128_GCM) ? 96 / 8 : 112 / 8;
                         break;
                     case CryptoSuites.AES_192_CM_HMAC_SHA1_80:
@@ -377,12 +439,10 @@ namespace SIPSorcery.Net
                     case CryptoSuites.AES_CM_192_HMAC_SHA1_80:
                     case CryptoSuites.AES_CM_192_HMAC_SHA1_32:
                         keyLength = 192 / 8;
-                        saltOffset = 192 / 8;
                         saltLength = 112 / 8;
                         break;
                     case CryptoSuites.AEAD_AES_256_GCM:
                         keyLength = 256 / 8;
-                        saltOffset = 256 / 8;
                         saltLength = 96 / 8;
                         break;
                     case CryptoSuites.AES_256_CM_HMAC_SHA1_80:
@@ -390,37 +450,42 @@ namespace SIPSorcery.Net
                     case CryptoSuites.AES_CM_256_HMAC_SHA1_80:
                     case CryptoSuites.AES_CM_256_HMAC_SHA1_32:
                         keyLength = 256 / 8;
-                        saltOffset = 256 / 8;
                         saltLength = 112 / 8;
                         break;
                     default:
                         return false;
                 }
 
-                if (keysalt.Length < keyLength + saltLength)
+                const int stackBufferLength = 64;
+                var maxDecodedLength = base64KeySalt.Length / 4 * 3;
+                byte[] rentedBuffer = null;
+
+                // Oversized key material is accepted, but must not cause unbounded stack allocation.
+                Span<byte> keysalt = maxDecodedLength <= stackBufferLength
+                    ? stackalloc byte[stackBufferLength]
+                    : rentedBuffer = ArrayPool<byte>.Shared.Rent(maxDecodedLength);
+
+                try
                 {
-                    return false;
-                }
-
-                key = new byte[keyLength];
-                Array.Copy(keysalt, 0, key, 0, keyLength);
-
-                salt = new byte[saltLength];
-                Array.Copy(keysalt, saltOffset, salt, 0, saltLength);
-
-                return true;
-            }
-
-            private static bool checkValidKeyInfoCharacters(string keyInfo)
-            {
-                foreach (char c in keyInfo)
-                {
-                    if (c < 0x21 || c > 0x7e)
+                    if (!Convert.TryFromBase64Chars(base64KeySalt, keysalt, out var bytesWritten)
+                        || bytesWritten < keyLength + saltLength)
                     {
                         return false;
                     }
+
+                    key = keysalt.Slice(0, keyLength).ToArray();
+                    salt = keysalt.Slice(keyLength, saltLength).ToArray();
+
+                    return true;
                 }
-                return true;
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(keysalt);
+                    if (rentedBuffer is not null)
+                    {
+                        ArrayPool<byte>.Shared.Return(rentedBuffer);
+                    }
+                }
             }
 
             private static bool IsValidLifeTime(ulong value)
@@ -438,74 +503,22 @@ namespace SIPSorcery.Net
                 return salt != null && salt.Length >= 12;
             }
 
-            private static bool TryParseLifeTimeString(string lifeTimeString, out ulong lifeTime)
+            private static bool TryParseLifeTimeString(ReadOnlySpan<char> lifeTimeString, out ulong lifeTime)
             {
                 lifeTime = 0;
 
-                if (string.IsNullOrWhiteSpace(lifeTimeString) || !lifeTimeString.StartsWith("2^"))
+                var lifeTimeSpan = lifeTimeString.Trim();
+                if (lifeTimeSpan.IsEmpty || !lifeTimeSpan.StartsWith("2^", StringComparison.Ordinal))
                 {
                     return false;
                 }
 
-                string exponentPart = lifeTimeString.Substring(2);
-                if (!ulong.TryParse(exponentPart, out ulong exponent) || exponent < 1 || exponent >= 64)
+                if (!ulong.TryParse(lifeTimeSpan.Slice(2), out var exponent) || exponent < 1 || exponent >= 64)
                 {
                     return false;
                 }
 
                 lifeTime = 1UL << (int)exponent;
-                return true;
-            }
-
-            private static bool parseKeyInfo(string keyInfo, out string mkiValue, out string mkiLen, out string lifeTimeString, out string base64KeySalt)
-            {
-                mkiValue = null;
-                mkiLen = null;
-                lifeTimeString = null;
-                base64KeySalt = null;
-                //KeyInfo must only contain visible printing characters
-                //and 40 char long, as its is the base64representation of concatenated Key and Salt
-                int pospipe1 = keyInfo.IndexOf(PIPE);
-                if (pospipe1 > 0)
-                {
-                    base64KeySalt = keyInfo.Substring(0, pospipe1);
-                    //find lifetime and mki
-                    //both may be omitted, but mki is recognized by a colon
-                    //usually lifetime comes before mki, if specified
-                    int posclnmki = keyInfo.IndexOf(COLON, pospipe1 + 1);
-                    int pospipe2 = keyInfo.IndexOf(PIPE, pospipe1 + 1);
-
-                    if (posclnmki > 0 && pospipe2 < 0)
-                    {
-                        mkiValue = keyInfo.Substring(pospipe1 + 1, posclnmki - pospipe1 - 1);
-                        mkiLen = keyInfo.Substring(posclnmki + 1);
-                    }
-                    else if (posclnmki > 0 && pospipe2 < posclnmki)
-                    {
-                        lifeTimeString = keyInfo.Substring(pospipe1 + 1, pospipe2 - pospipe1 - 1);
-                        mkiValue = keyInfo.Substring(pospipe2 + 1, posclnmki - pospipe2 - 1);
-                        mkiLen = keyInfo.Substring(posclnmki + 1);
-                    }
-                    else if (posclnmki > 0 && pospipe2 > posclnmki)
-                    {
-                        mkiValue = keyInfo.Substring(pospipe1 + 1, posclnmki - pospipe1 - 1);
-                        mkiLen = keyInfo.Substring(posclnmki + 1, pospipe2 - posclnmki - 1);
-                        lifeTimeString = keyInfo.Substring(pospipe2 + 1);
-                    }
-                    else if (posclnmki < 0 && pospipe2 < 0)
-                    {
-                        lifeTimeString = keyInfo.Substring(pospipe1 + 1);
-                    }
-                    else if (posclnmki < 0 && pospipe2 > 0)
-                    {
-                        return false;
-                    }
-                }
-                else
-                {
-                    base64KeySalt = keyInfo;
-                }
-
                 return true;
             }
 
@@ -611,21 +624,6 @@ namespace SIPSorcery.Net
             public const string WSH_PREFIX = "WSH=";
             public const string KDR_PREFIX = "KDR=";
 
-            private static readonly Dictionary<string, FecTypes> s_fecTypesLookup = CreateFecTypesLookup();
-            private static Dictionary<string, FecTypes> CreateFecTypesLookup()
-            {
-                var values = Enum.GetValues(typeof(FecTypes));
-                var lookup = new Dictionary<string, FecTypes>(values.Length - 1, StringComparer.Ordinal);
-                foreach (FecTypes ft in values)
-                {
-                    if (ft != FecTypes.unknown)
-                    {
-                        lookup[ft.ToString()] = ft;
-                    }
-                }
-                return lookup;
-            }
-
             private ulong m_kdr = 0;
             public ulong Kdr
             {
@@ -677,27 +675,43 @@ namespace SIPSorcery.Net
             }
             public override string ToString()
             {
-                if (this.SrtpSessionParam == SrtpSessionParams.unknown)
-                {
-                    return "";
-                }
+                var builder = new StringBuilder();
+                WriteString(builder);
+                return builder.ToString();
+            }
 
+            public void WriteString(StringBuilder builder)
+            {
                 switch (this.SrtpSessionParam)
                 {
                     case SrtpSessionParams.UNAUTHENTICATED_SRTP:
+                        builder.Append(nameof(SrtpSessionParams.UNAUTHENTICATED_SRTP));
+                        break;
                     case SrtpSessionParams.UNENCRYPTED_SRTP:
+                        builder.Append(nameof(SrtpSessionParams.UNENCRYPTED_SRTP));
+                        break;
                     case SrtpSessionParams.UNENCRYPTED_SRTCP:
-                        return this.SrtpSessionParam.ToString();
+                        builder.Append(nameof(SrtpSessionParams.UNENCRYPTED_SRTCP));
+                        break;
                     case SrtpSessionParams.wsh:
-                        return $"{WSH_PREFIX}{this.Wsh}";
+                        builder.Append(WSH_PREFIX).Append(this.Wsh);
+                        break;
                     case SrtpSessionParams.kdr:
-                        return $"{KDR_PREFIX}{this.Kdr}";
+                        builder.Append(KDR_PREFIX).Append(this.Kdr);
+                        break;
                     case SrtpSessionParams.fec_order:
-                        return $"{FEC_ORDER_PREFIX}{this.FecOrder.ToString()}";
+                        builder.Append(FEC_ORDER_PREFIX).Append(this.FecOrder switch
+                        {
+                            FecTypes.FEC_SRTP => nameof(FecTypes.FEC_SRTP),
+                            FecTypes.SRTP_FEC => nameof(FecTypes.SRTP_FEC),
+                            _ => this.FecOrder.ToString()
+                        });
+                        break;
                     case SrtpSessionParams.fec_key:
-                        return $"{FEC_KEY_PREFIX}{this.FecKey?.ToString()}";
+                        builder.Append(FEC_KEY_PREFIX);
+                        this.FecKey?.WriteString(builder);
+                        break;
                 }
-                return "";
             }
 
             public static SessionParameter Parse(string sessionParam, CryptoSuites cryptoSuite = CryptoSuites.AES_CM_128_HMAC_SHA1_80)
@@ -711,48 +725,53 @@ namespace SIPSorcery.Net
             }
 
             public static bool TryParse(string sessionParam, out SessionParameter result, CryptoSuites cryptoSuite = CryptoSuites.AES_CM_128_HMAC_SHA1_80)
+                => TryParse(sessionParam.AsSpan(), out result, cryptoSuite);
+
+            public static bool TryParse(ReadOnlySpan<char> sessionParam, out SessionParameter result, CryptoSuites cryptoSuite = CryptoSuites.AES_CM_128_HMAC_SHA1_80)
             {
                 result = null;
 
-                if (string.IsNullOrWhiteSpace(sessionParam))
+                if (sessionParam.IsWhiteSpace())
                 {
                     return true;
                 }
 
-                string p = sessionParam.Trim();
-                SessionParameter.SrtpSessionParams paramType = SrtpSessionParams.unknown;
-                if (p.StartsWith(KDR_PREFIX))
+                var p = sessionParam.Trim();
+                if (p.StartsWith(KDR_PREFIX, StringComparison.Ordinal))
                 {
-                    string sKdr = p.Substring(KDR_PREFIX.Length);
-                    if (uint.TryParse(sKdr, out uint kdr))
+                    if (uint.TryParse(p.Slice(KDR_PREFIX.Length), out var kdr))
                     {
                         result = new SessionParameter(SrtpSessionParams.kdr) { Kdr = kdr };
                         return true;
                     }
                 }
-                else if (p.StartsWith(WSH_PREFIX))
+                else if (p.StartsWith(WSH_PREFIX, StringComparison.Ordinal))
                 {
-                    string sWsh = p.Substring(WSH_PREFIX.Length);
-                    if (uint.TryParse(sWsh, out uint wsh))
+                    if (uint.TryParse(p.Slice(WSH_PREFIX.Length), out var wsh))
                     {
                         result = new SessionParameter(SrtpSessionParams.wsh) { Wsh = wsh };
                         return true;
                     }
                 }
-                else if (p.StartsWith(FEC_KEY_PREFIX))
+                else if (p.StartsWith(FEC_KEY_PREFIX, StringComparison.Ordinal))
                 {
-                    string sFecKey = p.Substring(FEC_KEY_PREFIX.Length);
-                    if (!KeyParameter.TryParse(sFecKey, out var fecKey, cryptoSuite))
+                    if (!KeyParameter.TryParse(p.Slice(FEC_KEY_PREFIX.Length), out var fecKey, cryptoSuite))
                     {
                         return false;
                     }
                     result = new SessionParameter(SrtpSessionParams.fec_key) { FecKey = fecKey };
                     return true;
                 }
-                else if (p.StartsWith(FEC_ORDER_PREFIX))
+                else if (p.StartsWith(FEC_ORDER_PREFIX, StringComparison.Ordinal))
                 {
-                    string sFecOrder = p.Substring(FEC_ORDER_PREFIX.Length);
-                    if (!s_fecTypesLookup.TryGetValue(sFecOrder, out var fecOrder))
+                    // Exact, case-sensitive names only; the compiler lowers the span switch to length and character checks.
+                    var fecOrder = p.Slice(FEC_ORDER_PREFIX.Length) switch
+                    {
+                        nameof(FecTypes.FEC_SRTP) => FecTypes.FEC_SRTP,
+                        nameof(FecTypes.SRTP_FEC) => FecTypes.SRTP_FEC,
+                        _ => FecTypes.unknown,
+                    };
+                    if (fecOrder == FecTypes.unknown)
                     {
                         return false;
                     }
@@ -760,21 +779,20 @@ namespace SIPSorcery.Net
                     result = new SessionParameter(SrtpSessionParams.fec_order) { FecOrder = fecOrder };
                     return true;
                 }
-                else
+                else if (p.SequenceEqual(nameof(SrtpSessionParams.UNAUTHENTICATED_SRTP).AsSpan()))
                 {
-                    if (!Enum.TryParse<SrtpSessionParams>(p, out paramType) || paramType.ToString() != p)
-                    {
-                        return false;
-                    }
-
-                    switch (paramType)
-                    {
-                        case SrtpSessionParams.UNAUTHENTICATED_SRTP:
-                        case SrtpSessionParams.UNENCRYPTED_SRTCP:
-                        case SrtpSessionParams.UNENCRYPTED_SRTP:
-                            result = new SessionParameter(paramType);
-                            return true;
-                    }
+                    result = new SessionParameter(SrtpSessionParams.UNAUTHENTICATED_SRTP);
+                    return true;
+                }
+                else if (p.SequenceEqual(nameof(SrtpSessionParams.UNENCRYPTED_SRTCP).AsSpan()))
+                {
+                    result = new SessionParameter(SrtpSessionParams.UNENCRYPTED_SRTCP);
+                    return true;
+                }
+                else if (p.SequenceEqual(nameof(SrtpSessionParams.UNENCRYPTED_SRTP).AsSpan()))
+                {
+                    result = new SessionParameter(SrtpSessionParams.UNENCRYPTED_SRTP);
+                    return true;
                 }
 
                 return false;
@@ -839,26 +857,39 @@ namespace SIPSorcery.Net
 
         public override string ToString()
         {
+            var builder = new StringBuilder();
+            return WriteString(builder) ? builder.ToString() : null;
+        }
+
+        public bool WriteString(StringBuilder builder)
+        {
             if (this.Tag < 1 || this.CryptoSuite == CryptoSuites.unknown || this.KeyParams.Count < 1)
             {
-                return null;
+                return false;
             }
 
-            string s = CRYPTO_ATTRIBUE_PREFIX + this.Tag + WHITE_SPACE + this.CryptoSuite.ToString() + WHITE_SPACE;
-            for (int i = 0; i < this.KeyParams.Count; i++)
+            var cryptoSuiteIndex = (int)this.CryptoSuite;
+            var cryptoSuiteName = (uint)cryptoSuiteIndex < (uint)s_cryptoSuiteNames.Length
+                ? s_cryptoSuiteNames[cryptoSuiteIndex]
+                : this.CryptoSuite.ToString();
+
+            builder.Append(CRYPTO_ATTRIBUE_PREFIX).Append(this.Tag).Append(WHITE_SPACE).Append(cryptoSuiteName).Append(WHITE_SPACE);
+            for (var i = 0; i < this.KeyParams.Count; i++)
             {
                 if (i > 0)
                 {
-                    s += SEMI_COLON;
+                    builder.Append(SEMI_COLON);
                 }
 
-                s += this.KeyParams[i].ToString();
+                this.KeyParams[i].WriteString(builder);
             }
             if (this.SessionParam != null)
             {
-                s += WHITE_SPACE + this.SessionParam.ToString();
+                builder.Append(WHITE_SPACE);
+                this.SessionParam.WriteString(builder);
             }
-            return s;
+
+            return true;
         }
 
         public static SDPSecurityDescription Parse(string cryptoLine)
@@ -866,6 +897,16 @@ namespace SIPSorcery.Net
             if (!TryParse(cryptoLine, out var securityDescription))
             {
                 throw new FormatException($"cryptoLine '{cryptoLine}' is not recognized as a valid SDP Security Description ");
+            }
+
+            return securityDescription;
+        }
+
+        public static SDPSecurityDescription Parse(ReadOnlySpan<char> cryptoLine)
+        {
+            if (!TryParse(cryptoLine, out var securityDescription))
+            {
+                throw new FormatException($"cryptoLine '{cryptoLine.ToString()}' is not recognized as a valid SDP Security Description ");
             }
 
             return securityDescription;
@@ -879,55 +920,110 @@ namespace SIPSorcery.Net
                 return true;
             }
 
+            // The string overload keeps its original prefix and colon matching so existing callers observe the same results.
             if (!cryptoLine.StartsWith(CRYPTO_ATTRIBUE_PREFIX))
             {
                 return false;
             }
 
-            string sCryptoValue = cryptoLine.Substring(cryptoLine.IndexOf(COLON) + 1);
+            return TryParseCryptoValue(cryptoLine.AsSpan(cryptoLine.IndexOf(COLON) + 1), out securityDescription);
+        }
 
+        public static bool TryParse(ReadOnlySpan<char> cryptoLine, out SDPSecurityDescription securityDescription)
+        {
+            securityDescription = null;
+            if (cryptoLine.IsWhiteSpace())
+            {
+                return true;
+            }
+
+            if (!cryptoLine.StartsWith(CRYPTO_ATTRIBUE_PREFIX.AsSpan(), StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            return TryParseCryptoValue(cryptoLine.Slice(CRYPTO_ATTRIBUE_PREFIX.Length), out securityDescription);
+        }
+
+        /// <summary>
+        /// Parses the value that follows the crypto attribute prefix.
+        /// </summary>
+        /// <param name="sCryptoValue">The crypto attribute value.</param>
+        /// <param name="securityDescription">The parsed security description, or a partially populated instance if parsing fails after the value was accepted.</param>
+        /// <returns>True if the value was a valid security description.</returns>
+        private static bool TryParseCryptoValue(ReadOnlySpan<char> sCryptoValue, out SDPSecurityDescription securityDescription)
+        {
             securityDescription = new SDPSecurityDescription();
-            string[] sCryptoParts = sCryptoValue.Split(WHITE_SPACES, StringSplitOptions.RemoveEmptyEntries);
+            Span<Range> sCryptoPartRanges = stackalloc Range[5];
+            var sCryptoPartCount = sCryptoValue.SplitAny(sCryptoPartRanges, WHITE_SPACES.AsSpan(), StringSplitOptions.RemoveEmptyEntries);
             if (sCryptoValue.Length < 2)
             {
                 return false;
             }
 
-            if (!uint.TryParse(sCryptoParts[0], out var tag))
+            if (sCryptoPartCount < 2)
+            {
+                return false;
+            }
+
+            if (!uint.TryParse(sCryptoValue[sCryptoPartRanges[0]], out var tag))
             {
                 return false;
             }
             securityDescription.Tag = tag;
 
-            if (!s_cryptoSuiteLookup.TryGetValue(sCryptoParts[1], out var cryptoSuite))
+            // Exact, case-sensitive suite names only (no numeric values and no "unknown"); the compiler
+            // lowers the span switch to length and character checks, so no string or lookup is needed.
+            var cryptoSuite = sCryptoValue[sCryptoPartRanges[1]] switch
+            {
+                nameof(CryptoSuites.AES_CM_128_HMAC_SHA1_80) => CryptoSuites.AES_CM_128_HMAC_SHA1_80,
+                nameof(CryptoSuites.AES_CM_128_HMAC_SHA1_32) => CryptoSuites.AES_CM_128_HMAC_SHA1_32,
+                nameof(CryptoSuites.F8_128_HMAC_SHA1_80) => CryptoSuites.F8_128_HMAC_SHA1_80,
+                nameof(CryptoSuites.AEAD_AES_128_GCM) => CryptoSuites.AEAD_AES_128_GCM,
+                nameof(CryptoSuites.AEAD_AES_256_GCM) => CryptoSuites.AEAD_AES_256_GCM,
+                nameof(CryptoSuites.AES_192_CM_HMAC_SHA1_80) => CryptoSuites.AES_192_CM_HMAC_SHA1_80,
+                nameof(CryptoSuites.AES_192_CM_HMAC_SHA1_32) => CryptoSuites.AES_192_CM_HMAC_SHA1_32,
+                nameof(CryptoSuites.AES_256_CM_HMAC_SHA1_80) => CryptoSuites.AES_256_CM_HMAC_SHA1_80,
+                nameof(CryptoSuites.AES_256_CM_HMAC_SHA1_32) => CryptoSuites.AES_256_CM_HMAC_SHA1_32,
+                nameof(CryptoSuites.AES_CM_192_HMAC_SHA1_80) => CryptoSuites.AES_CM_192_HMAC_SHA1_80,
+                nameof(CryptoSuites.AES_CM_192_HMAC_SHA1_32) => CryptoSuites.AES_CM_192_HMAC_SHA1_32,
+                nameof(CryptoSuites.AES_CM_256_HMAC_SHA1_80) => CryptoSuites.AES_CM_256_HMAC_SHA1_80,
+                nameof(CryptoSuites.AES_CM_256_HMAC_SHA1_32) => CryptoSuites.AES_CM_256_HMAC_SHA1_32,
+                _ => CryptoSuites.unknown,
+            };
+            if (cryptoSuite == CryptoSuites.unknown)
             {
                 return false;
             }
             securityDescription.CryptoSuite = cryptoSuite;
 
-            if (sCryptoParts.Length < 3)
+            if (sCryptoPartCount < 3)
             {
                 return false;
             }
 
-            string[] sKeyParams = sCryptoParts[2].Split(SEMI_COLON);
-            if (sKeyParams.Length < 1)
+            var sKeyParams = sCryptoValue[sCryptoPartRanges[2]];
+            var hasKeyParam = false;
+            foreach (var keyParamRange in sKeyParams.Split(SEMI_COLON))
             {
-                securityDescription = null;
-                return false;
-            }
-            foreach (string kp in sKeyParams)
-            {
-                if (!KeyParameter.TryParse(kp, out var keyParam, securityDescription.CryptoSuite))
+                hasKeyParam = true;
+                if (!KeyParameter.TryParse(sKeyParams[keyParamRange], out var keyParam, securityDescription.CryptoSuite))
                 {
                     securityDescription = null;
                     return false;
                 }
                 securityDescription.KeyParams.Add(keyParam);
             }
-            if (sCryptoParts.Length > 3)
+
+            if (!hasKeyParam)
             {
-                if (!SessionParameter.TryParse(sCryptoParts[3], out var sessionParam, securityDescription.CryptoSuite))
+                securityDescription = null;
+                return false;
+            }
+
+            if (sCryptoPartCount > 3)
+            {
+                if (!SessionParameter.TryParse(sCryptoValue[sCryptoPartRanges[3]], out var sessionParam, securityDescription.CryptoSuite))
                 {
                     securityDescription = null;
                     return false;

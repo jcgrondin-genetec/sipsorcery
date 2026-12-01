@@ -13,12 +13,35 @@
     <Project Path="test/FFmpegTranscodeTest/FFmpegTranscodeTest.csproj" />
     <Project Path="test/FFmpegWebRtcReceiver/FFmpegWebRTCReceiver.csproj" />
     <Project Path="test/integration/SIPSorcery.IntegrationTests.csproj" />
+    <Project Path="test/SIPSorcery.AV1.UnitTest/SIPSorcery.AV1.UnitTest.csproj" />
+    <Project Path="test/SIPSorcery.Cli.UnitTest/SIPSorcery.Cli.UnitTest.csproj" />
+    <Project Path="test/SIPSorcery.H264.TestVectors/SIPSorcery.H264.TestVectors.csproj" />
+    <Project Path="test/SIPSorcery.H264.UnitTest/SIPSorcery.H264.UnitTest.csproj" />
     <Project Path="test/SIPSorcery.OpenAI.Realtime.UnitTest/SIPSorcery.OpenAI.Realtime.UnitTests.csproj" />
+    <Project Path="test/SIPSorcery.VP8.TestVectors/SIPSorcery.VP8.TestVectors.csproj" />
+    <Project Path="test/SIPSorcery.VP8.UnitTest/SIPSorcery.VP8.UnitTest.csproj" />
+    <Project Path="test/SIPSorcery.VP9.TestVectors/SIPSorcery.VP9.TestVectors.csproj" />
+    <Project Path="test/SIPSorcery.VP9.UnitTest/SIPSorcery.VP9.UnitTest.csproj" />
     <Project Path="test/SIPSorceryMedia.Abstractions.UnitTest/SIPSorceryMedia.Abstractions.UnitTest.csproj" />
+    <Project Path="test/SIPSorceryMedia.FFmpeg.UnitTest/SIPSorceryMedia.FFmpeg.UnitTest.csproj" />
     <Project Path="test/unit/SIPSorcery.UnitTests.csproj" />
     <Project Path="test/VideoCaptureTest/VideoCaptureTest.csproj" />
-    <Project Path="test/VP8.Net.TestVectors/VP8.Net.TestVectors.csproj" />
-    <Project Path="test/VP8.Net.UnitTest/VP8.Net.UnitTest.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/TranscodeLoop/TranscodeLoop.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/SIPSorcery/">
+    <Project Path="benchmarks/SIPSorcery/IceBenchmarks/IceBenchmarks.csproj" />
+    <Project Path="benchmarks/SIPSorcery/SdpBenchmarks/SdpBenchmarks.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/SIPSorcery.H264/">
+    <Project Path="benchmarks/SIPSorcery.H264/H264Benchmarks/H264Benchmarks.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/SIPSorcery.VP9/">
+    <Project Path="benchmarks/SIPSorcery.VP9/VP9Benchmarks/VP9Benchmarks.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/SIPSorceryMedia.Abstractions/">
+    <Project Path="benchmarks/SIPSorceryMedia.Abstractions/PixelConverterBenchmarks/PixelConverterBenchmarks.csproj" />
   </Folder>
   <Folder Name="/examples/">
     <Project Path="examples/sipcmdline/sipcmdline.csproj" />
@@ -42,9 +65,9 @@
     <Project Path="examples/OpenAIExamples/GetStartedSIP/GetStartedSIP.csproj" />
     <Project Path="examples/OpenAIExamples/GetStartedWebRTCAndSIP/GetStartedWebRTCAndSIP.csproj" />
     <Project Path="examples/OpenAIExamples/LocalFunctions/LocalFunctions.csproj" />
+    <Project Path="examples/OpenAIExamples/SIPSorcery.OpenAI.Realtime/SIPSorcery.OpenAI.Realtime.csproj" />
   </Folder>
   <Folder Name="/examples/SIPExamples/">
-    <Project Path="examples/SIPExamples/AndroidSIPGetStarted/AndroidSIPGetStarted.csproj" />
     <Project Path="examples/SIPExamples/AsteriskIce/AsteriskIce.csproj" />
     <Project Path="examples/SIPExamples/AttendedTransfer/AttendedTransfer.csproj" />
     <Project Path="examples/SIPExamples/CallHoldAndTransfer/CallHoldAndTransfer.csproj" />
@@ -88,33 +111,38 @@
     <Project Path="examples/SIPScenarios/OnHoldScenario/Caller/Caller.csproj" />
   </Folder>
   <Folder Name="/examples/Softphone/">
-    <Project Path="examples/Softphone/SIPSorcery.SoftPhone.csproj" />
+    <Project Path="examples/Softphonev2/desktop/Softphonev2.Desktop.csproj" />
   </Folder>
   <Folder Name="/examples/WebRTCExamples/">
+    <Project Path="examples/WebRTCExamples/AvatarPipeline/AvatarPipeline.csproj" />
+    <Project Path="examples/WebRTCExamples/CloudflareSfu/CloudflareSfu.csproj" />
+    <Project Path="examples/WebRTCExamples/CloudflareTurn/CloudflareTurn.csproj" />
     <Project Path="examples/WebRTCExamples/FfmpegToWebRTC/FfmpegToWebRTC.csproj" />
     <Project Path="examples/WebRTCExamples/JanusWebRTCStream/JanusWebRTCStream.csproj" />
+    <Project Path="examples/WebRTCExamples/LiveKitWebRTC/LiveKitWebRTC.csproj" />
     <Project Path="examples/WebRTCExamples/RtspToWebRTCAudioAndVideo/RtspToWebRTCAudioAndVideo.csproj" />
     <Project Path="examples/WebRTCExamples/SIPToWebRtcBridge/SIPToWebRtcBridge.csproj" />
     <Project Path="examples/WebRTCExamples/SIPToWebRtcBridgeVideo/SIPToWebRtcBridgeVideo.csproj" />
+    <Project Path="examples/WebRTCExamples/WebRTCAudioScope/WebRTCAudioScope.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCClient/WebRTCClient.csproj" />
-    <Project Path="examples/WebRTCExamples/WebRTCClientVP8Net/WebRTCClientVP8Net.csproj" />
+    <Project Path="examples/WebRTCExamples/WebRTCClientCodecs/WebRTCClientCodecs.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCDaemon/WebRTCDaemon.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCEchoClient/WebRTCEchoClient.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCEchoServer/WebRTCEchoServer.csproj" />
-    <Project Path="examples/WebRTCExamples/WebRTCFFmpegGetStarted/WebRTCFFmpegGetStarted.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCGetStarted/WebRTCGetStarted.csproj" />
+    <Project Path="examples/WebRTCExamples/WebRTCGetStartedCodecs/WebRTCGetStartedCodecs.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCGetStartedDataChannel/WebRTCGetStartedDataChannel.csproj" />
-    <Project Path="examples/WebRTCExamples/WebRTCGetStartedVP8Net/WebRTCGetStartedVP8Net.csproj" />
+    <Project Path="examples/WebRTCExamples/WebRTCMaxHeadroom/WebRTCMaxHeadroom.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCMp4Source/WebRTCMp4Source.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCNoSignalling/WebRTCNoSignalling.csproj" />
-    <Project Path="examples/WebRTCExamples/WebRTCOpenGL/WebRTCOpenGL.csproj" />
-    <Project Path="examples/WebRTCExamples/WebRTCOpenGLSource/WebRTCOpenGLSource.csproj" />
+    <Project Path="examples/WebRTCExamples/WebRTCNostrSignalling/WebRTCNostrSignalling.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCReceiveAudio/WebRTCReceiveAudio.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCReceiver/WebRTCReceiver.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCSendAudio/WebRTCSendAudio.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCTestPatternRest/WebRTCTestPatternRest.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCTestPatternServer/WebRTCTestPatternServer.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCtoFfplay/WebRTCtoFfplay.csproj" />
+    <Project Path="examples/WebRTCExamples/WebRtcVideoFecDemo/WebRtcVideoFecDemo.csproj" />
     <Project Path="examples/WebRTCExamples/WebRTCWebcamServer/WebRTCWebcamServer.csproj" />
   </Folder>
   <Folder Name="/examples/WebRTCExamples/sipjs/">
@@ -131,12 +159,15 @@
     <Project Path="examples/WebRTCScenarios/DataChannelStressTest/DataChannelStressTest.csproj" />
   </Folder>
   <Folder Name="/src/">
-    <Project Path="src/SIPSorcery.OpenAI.Realtime/SIPSorcery.OpenAI.Realtime.csproj" />
+    <Project Path="src/SIPSorcery.AV1/SIPSorcery.AV1.csproj" />
+    <Project Path="src/SIPSorcery.Cli/SIPSorcery.Cli.csproj" />
+    <Project Path="src/SIPSorcery.H264/SIPSorcery.H264.csproj" />
+    <Project Path="src/SIPSOrcery.VP8/SIPSorcery.VP8.csproj" />
+    <Project Path="src/SIPSorcery.VP9/SIPSorcery.VP9.csproj" />
     <Project Path="src/SIPSorcery/SIPSorcery.csproj" />
     <Project Path="src/SIPSorceryMedia.Abstractions/SIPSorceryMedia.Abstractions.csproj" />
     <Project Path="src/SIPSorceryMedia.FFmpeg/SIPSorceryMedia.FFmpeg.csproj" />
     <Project Path="src/SIPSorceryMedia.Windows/SIPSorceryMedia.Windows.csproj" />
-    <Project Path="src/VP8.Net/VP8.Net.csproj" />
   </Folder>
   <Properties Name="TestCaseManagementSettings" Scope="PostLoad">
     <Property Name="CategoryFile" Value="SIPSorcery-Core.vsmdi" />

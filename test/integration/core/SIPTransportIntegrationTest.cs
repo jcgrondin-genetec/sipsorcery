@@ -27,6 +27,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using SIPSorcery.Sys;
+using SIPSorcery.UnitTests;
 using Xunit;
 
 namespace SIPSorcery.SIP.IntegrationTests
@@ -50,8 +51,8 @@ namespace SIPSorcery.SIP.IntegrationTests
         [Trait("Category", "IPv6")]
         public async Task IPv6LoopbackSendReceiveTest()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             if (!Socket.OSSupportsIPv6)
             {
@@ -107,8 +108,8 @@ namespace SIPSorcery.SIP.IntegrationTests
         [Fact]
         public async Task IPv4LoopbackSendReceiveTest()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             ManualResetEventSlim serverReadyEvent = new ManualResetEventSlim(false);
             CancellationTokenSource cancelServer = new CancellationTokenSource();
@@ -158,8 +159,8 @@ namespace SIPSorcery.SIP.IntegrationTests
         [Trait("Category", "IPv6")]
         public async Task IPv6TcpLoopbackSendReceiveTest()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             if (!Socket.OSSupportsIPv6)
             {
@@ -213,8 +214,8 @@ namespace SIPSorcery.SIP.IntegrationTests
         [Fact]
         public async Task IPv4TcpLoopbackSendReceiveTest()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             ManualResetEventSlim serverReadyEvent = new ManualResetEventSlim(false);
             CancellationTokenSource cancelServer = new CancellationTokenSource();
@@ -269,8 +270,8 @@ namespace SIPSorcery.SIP.IntegrationTests
         [Fact]
         public async Task IPv4TcpLoopbackConsecutiveSendReceiveTest()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             // This test fails on WSL and Linux due to closed TCP sockets going into the TIME_WAIT state.
             // See comment in SIPTCPChannel.OnSIPStreamDisconnected for additional info.
@@ -332,8 +333,8 @@ namespace SIPSorcery.SIP.IntegrationTests
         [Trait("Category", "IPv6")]
         public async Task IPv6TlsLoopbackSendReceiveTest()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             if (!Socket.OSSupportsIPv6)
             {
@@ -362,8 +363,10 @@ namespace SIPSorcery.SIP.IntegrationTests
                 logger.LogDebug("Server Certificate loaded from file, Subject={Subject}, valid={Valid}.", serverCertificate.Subject, verifyCert);
 
                 var serverChannel = new SIPTLSChannel(serverCertificate, IPAddress.IPv6Loopback, 0);
+                serverChannel.BypassCertificateValidation = true;
                 serverChannel.DisableLocalTCPSocketsCheck = true;
                 var clientChannel = new SIPTLSChannel(new IPEndPoint(IPAddress.IPv6Loopback, 0));
+                clientChannel.BypassCertificateValidation = true;
                 clientChannel.DisableLocalTCPSocketsCheck = true;
 
                 var serverTask = Task.Run(() => { RunServer(serverChannel, cancelServer, serverReadyEvent); }, cancelServer.Token);
@@ -407,8 +410,8 @@ namespace SIPSorcery.SIP.IntegrationTests
         [Fact]
         public async Task IPv4TlsLoopbackSendReceiveTest()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
             {
@@ -433,8 +436,10 @@ namespace SIPSorcery.SIP.IntegrationTests
                 logger.LogDebug("Server Certificate loaded from file, Subject={Subject}, valid={Valid}.", serverCertificate.Subject, verifyCert);
 
                 var serverChannel = new SIPTLSChannel(serverCertificate, IPAddress.Loopback, 0);
+                serverChannel.BypassCertificateValidation = true;
                 serverChannel.DisableLocalTCPSocketsCheck = true;
                 var clientChannel = new SIPTLSChannel(new IPEndPoint(IPAddress.Loopback, 0));
+                clientChannel.BypassCertificateValidation = true;
                 clientChannel.DisableLocalTCPSocketsCheck = true;
 
                 var serverTask = Task.Run(() => { RunServer(serverChannel, cancelServer, serverReadyEvent); }, cancelServer.Token);
@@ -486,8 +491,8 @@ namespace SIPSorcery.SIP.IntegrationTests
         [Fact]
         public async Task TcpTrickleReceiveTest()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             TaskCompletionSource<bool> testComplete = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -591,13 +596,13 @@ namespace SIPSorcery.SIP.IntegrationTests
         [Fact]
         public async Task WebSocketLoopbackSendReceiveTest()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             var serverChannel = new SIPWebSocketChannel(IPAddress.Loopback, 9000);
             var clientChannel = new SIPClientWebSocketChannel();
             var sipTransport = new SIPTransport();
-            sipTransport.AddSIPChannel(new List<SIPChannel> { serverChannel, clientChannel });
+            sipTransport.AddSIPChannel(new List<ISIPChannel> { serverChannel, clientChannel });
 
             ManualResetEvent gotResponseMre = new ManualResetEvent(false);
 
@@ -636,13 +641,13 @@ namespace SIPSorcery.SIP.IntegrationTests
         [Fact]
         public async Task WebSocketLoopbackLargeSendReceiveTest()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             var serverChannel = new SIPWebSocketChannel(IPAddress.Loopback, 9001);
             var clientChannel = new SIPClientWebSocketChannel();
             var sipTransport = new SIPTransport();
-            sipTransport.AddSIPChannel(new List<SIPChannel> { serverChannel, clientChannel });
+            sipTransport.AddSIPChannel(new List<ISIPChannel> { serverChannel, clientChannel });
 
             ManualResetEvent gotResponseMre = new ManualResetEvent(false);
 
@@ -686,12 +691,70 @@ namespace SIPSorcery.SIP.IntegrationTests
             logger.LogDebug("Test complete.");
         }
 
+        /// <summary>
+        /// Tests that a client web socket channel keeps servicing its connection after the server sends a
+        /// message with a Content-Length too large to be used.
+        /// </summary>
+        /// <remarks>
+        /// GHSA-j5j8-rhcm-7fp9. The oversized value threw out of the receive loop's parse, which ran before
+        /// the loop re-armed the connection's receive task. The completed task was left in place, so
+        /// Task.WaitAny returned it again immediately and the loop re-parsed the same bytes at 100% CPU for
+        /// as long as the process ran. Nothing sent after the bad message was ever processed, on this or on
+        /// any other connection the channel's single monitor task served, which is what this test asserts
+        /// against: the response sent straight after the bad message has to arrive.
+        /// </remarks>
+        [Fact]
+        public async Task WebSocketClientSurvivesOversizedContentLengthTest()
+        {
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
+
+            var serverChannel = new SIPWebSocketChannel(IPAddress.Loopback, 9002);
+            var clientChannel = new SIPClientWebSocketChannel();
+            var sipTransport = new SIPTransport();
+            sipTransport.AddSIPChannel(new List<SIPChannel> { serverChannel, clientChannel });
+
+            ManualResetEvent gotResponseMre = new ManualResetEvent(false);
+
+            sipTransport.SIPTransportRequestReceived += async (localSIPEndPoint, remoteEndPoint, sipRequest) =>
+            {
+                // Sent on the raw channel so that it reaches the client exactly as a hostile or on path
+                // web socket server would send it, ahead of anything the transport would produce.
+                byte[] oversizedMessage = Encoding.UTF8.GetBytes($"SIP/2.0 200 OK{SIPConstants.CRLF}Content-Length: 99999999999{SIPConstants.CRLF}{SIPConstants.CRLF}");
+                await serverChannel.SendAsync(remoteEndPoint, oversizedMessage, false, remoteEndPoint.ConnectionID);
+
+                SIPResponse optionsResponse = SIPResponse.GetResponse(sipRequest, SIPResponseStatusCodesEnum.Ok, null);
+                await sipTransport.SendResponseAsync(optionsResponse);
+            };
+
+            SIPResponse rtnResponse = null;
+
+            sipTransport.SIPTransportResponseReceived += (localSIPEndPoint, remoteEndPoint, sipResponse) =>
+            {
+                rtnResponse = sipResponse;
+                gotResponseMre.Set();
+                return Task.CompletedTask;
+            };
+
+            var serverUri = serverChannel.GetContactURI(SIPSchemesEnum.sip, clientChannel.ListeningSIPEndPoint);
+            var optionsRequest = SIPRequest.GetRequest(SIPMethodsEnum.OPTIONS, serverUri);
+            await sipTransport.SendRequestAsync(optionsRequest);
+
+            gotResponseMre.WaitOne(TRANSPORT_TEST_TIMEOUT, false);
+
+            Assert.NotNull(rtnResponse);
+
+            sipTransport.Shutdown();
+
+            logger.LogDebug("Test complete.");
+        }
+
         [Fact]
         public async Task TlsDoesNotGetStuckOnIncompleteTcpConnection()
         {
             // Arrange
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             ManualResetEventSlim serverReadyEvent = new ManualResetEventSlim(false);
             CancellationTokenSource cancelServer = new CancellationTokenSource();
@@ -708,10 +771,12 @@ namespace SIPSorcery.SIP.IntegrationTests
             serverCertificate.Verify();
 
             var serverChannel = new SIPTLSChannel(serverCertificate, IPAddress.Loopback, 0);
+            serverChannel.BypassCertificateValidation = true;
             serverChannel.DisableLocalTCPSocketsCheck = true;
             var serverTask = Task.Run(() => { RunServer(serverChannel, cancelServer, serverReadyEvent); }, cancelServer.Token);
 
             var tlsClientChannel = new SIPTLSChannel(new IPEndPoint(IPAddress.Loopback, 0));
+            tlsClientChannel.BypassCertificateValidation = true;
             tlsClientChannel.DisableLocalTCPSocketsCheck = true;
 
             var tcpConnection = new TcpClient(new IPEndPoint(IPAddress.Loopback, 0));

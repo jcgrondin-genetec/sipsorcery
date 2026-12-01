@@ -17,6 +17,7 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Serilog;
@@ -134,6 +135,11 @@ namespace SIPSorcery.UnitTests
         }
     }
 
+    public static class TestHelper
+    {
+        public static string GetCurrentMethodName([CallerMemberName] string methodName = default) => methodName;
+    }
+
     public class MockMediaSession : IMediaSession
     {
         private const string RTP_MEDIA_PROFILE = "RTP/AVP";
@@ -154,6 +160,11 @@ namespace SIPSorcery.UnitTests
         public event Action<IPEndPoint, RTPEvent, RTPHeader> OnRtpEvent;
         public event Action<SDPMediaTypesEnum> OnTimeout;
 #pragma warning restore 67
+
+        /// <summary>
+        /// Allows tests to simulate an RTP inactivity timeout on the media session.
+        /// </summary>
+        public void RaiseTimeout(SDPMediaTypesEnum mediaType) => OnTimeout?.Invoke(mediaType);
 
         public void Close(string reason)
         {

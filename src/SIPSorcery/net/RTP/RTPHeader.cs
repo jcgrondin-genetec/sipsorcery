@@ -17,7 +17,6 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
-using System.Linq;
 using SIPSorcery.Sys;
 
 namespace SIPSorcery.Net;
@@ -60,6 +59,18 @@ public class RTPHeader
     }
 
     /// <summary>
+    /// Creates a header for a packet being sent, whose sequence number, timestamp and SSRC are already known. The
+    /// public constructor fills those with random values, three cryptographic random number calls and three small
+    /// allocations, that the send path would overwrite on every packet.
+    /// </summary>
+    internal RTPHeader(ushort sequenceNumber, uint timestamp, uint syncSource)
+    {
+        SequenceNumber = sequenceNumber;
+        Timestamp = timestamp;
+        SyncSource = syncSource;
+    }
+
+    /// <summary>
     /// Extract and load the RTP header from an RTP packet.
     /// </summary>
     /// <param name="packet"></param>
@@ -70,21 +81,10 @@ public class RTPHeader
             throw new ApplicationException("The packet did not contain the minimum number of bytes for an RTP header packet.");
         }
 
-        UInt16 firstWord = BitConverter.ToUInt16(packet, 0);
-
-        if (BitConverter.IsLittleEndian)
-        {
-            firstWord = NetConvert.DoReverseEndian(firstWord);
-            SequenceNumber = NetConvert.DoReverseEndian(BitConverter.ToUInt16(packet, 2));
-            Timestamp = NetConvert.DoReverseEndian(BitConverter.ToUInt32(packet, 4));
-            SyncSource = NetConvert.DoReverseEndian(BitConverter.ToUInt32(packet, 8));
-        }
-        else
-        {
-            SequenceNumber = BitConverter.ToUInt16(packet, 2);
-            Timestamp = BitConverter.ToUInt32(packet, 4);
-            SyncSource = BitConverter.ToUInt32(packet, 8);
-        }
+        UInt16 firstWord = BinaryPrimitives.ReadUInt16BigEndian(packet);
+        SequenceNumber = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(2));
+        Timestamp = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(4));
+        SyncSource = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(8));
 
 
         Version = firstWord >> 14;
@@ -100,20 +100,10 @@ public class RTPHeader
 
         if (HeaderExtensionFlag == 1 && (packet.Length >= (headerAndCSRCLength + 4)))
         {
-            if (BitConverter.IsLittleEndian)
-            {
-                ExtensionProfile = NetConvert.DoReverseEndian(BitConverter.ToUInt16(packet, 12 + 4 * CSRCCount));
-                headerExtensionLength += 2;
-                ExtensionLength = NetConvert.DoReverseEndian(BitConverter.ToUInt16(packet, 14 + 4 * CSRCCount));
-                headerExtensionLength += 2 + ExtensionLength * 4;
-            }
-            else
-            {
-                ExtensionProfile = BitConverter.ToUInt16(packet, 12 + 4 * CSRCCount);
-                headerExtensionLength += 2;
-                ExtensionLength = BitConverter.ToUInt16(packet, 14 + 4 * CSRCCount);
-                headerExtensionLength += 2 + ExtensionLength * 4;
-            }
+            ExtensionProfile = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(12 + 4 * CSRCCount));
+            headerExtensionLength += 2;
+            ExtensionLength = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(14 + 4 * CSRCCount));
+            headerExtensionLength += 2 + ExtensionLength * 4;
 
             if (ExtensionLength > 0 && packet.Length >= (headerAndCSRCLength + 4 + ExtensionLength * 4))
             {
@@ -145,73 +135,50 @@ public class RTPHeader
     public byte[] GetBytes()
     {
         byte[] header = new byte[Length];
+        WriteTo(header);
+        return header;
+    }
+
+    /// <summary>
+    /// Serialises the header into the start of <paramref name="destination"/>, exactly as <see cref="GetBytes"/>
+    /// would, so a packet can be built in a single buffer without a separate array for its header.
+    /// </summary>
+    /// <param name="destination">The buffer to write to. Must be at least <see cref="Length"/> bytes.</param>
+    /// <returns>The number of bytes written, which is <see cref="Length"/>.</returns>
+    internal int WriteTo(Span<byte> destination)
+    {
+        int length = Length;
+        Span<byte> header = destination.Slice(0, length);
+
+        // GetBytes writes into a new, zeroed, array and leaves the CSRC list zeroed, so do the same here whatever the
+        // destination held before.
+        header.Clear();
 
         UInt16 firstWord = Convert.ToUInt16(Version * 16384 + PaddingFlag * 8192 + HeaderExtensionFlag * 4096 + CSRCCount * 256 + MarkerBit * 128 + PayloadType);
 
-        if (BitConverter.IsLittleEndian)
-        {
-            Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(firstWord)), 0, header, 0, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(SequenceNumber)), 0, header, 2, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(Timestamp)), 0, header, 4, 4);
-            Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(SyncSource)), 0, header, 8, 4);
+        BinaryPrimitives.WriteUInt16BigEndian(header, firstWord);
+        BinaryPrimitives.WriteUInt16BigEndian(header.Slice(2), SequenceNumber);
+        BinaryPrimitives.WriteUInt32BigEndian(header.Slice(4), Timestamp);
+        BinaryPrimitives.WriteUInt32BigEndian(header.Slice(8), SyncSource);
 
-            if (HeaderExtensionFlag == 1)
-            {
-                Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(ExtensionProfile)), 0, header, 12 + 4 * CSRCCount, 2);
-                Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(ExtensionLength)), 0, header, 14 + 4 * CSRCCount, 2);
-            }
-        }
-        else
+        if (HeaderExtensionFlag == 1)
         {
-            Buffer.BlockCopy(BitConverter.GetBytes(firstWord), 0, header, 0, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(SequenceNumber), 0, header, 2, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(Timestamp), 0, header, 4, 4);
-            Buffer.BlockCopy(BitConverter.GetBytes(SyncSource), 0, header, 8, 4);
-
-            if (HeaderExtensionFlag == 1)
-            {
-                Buffer.BlockCopy(BitConverter.GetBytes(ExtensionProfile), 0, header, 12 + 4 * CSRCCount, 2);
-                Buffer.BlockCopy(BitConverter.GetBytes(ExtensionLength), 0, header, 14 + 4 * CSRCCount, 2);
-            }
+            BinaryPrimitives.WriteUInt16BigEndian(header.Slice(12 + 4 * CSRCCount), ExtensionProfile);
+            BinaryPrimitives.WriteUInt16BigEndian(header.Slice(14 + 4 * CSRCCount), ExtensionLength);
         }
 
         if (ExtensionLength > 0 && ExtensionPayload != null)
         {
-            Buffer.BlockCopy(ExtensionPayload, 0, header, 16 + 4 * CSRCCount, ExtensionLength * 4);
+            ExtensionPayload.AsSpan(0, ExtensionLength * 4).CopyTo(header.Slice(16 + 4 * CSRCCount));
         }
 
-        return header;
+        return length;
     }
 
-    private RTPHeaderExtensionData GetExtensionAtPosition(ref int position, int id, int len, RTPHeaderExtensionType type, out bool invalid)
-    {
-        RTPHeaderExtensionData ext = null;
-        if (ExtensionPayload != null)
-        {
-            if (id != 0)
-            {
-                if (position + len > ExtensionPayload.Length)
-                {
-                    // invalid extension
-                    invalid = true;
-                    return null;
-                }
-                ext = new RTPHeaderExtensionData(id, ExtensionPayload.Skip(position).Take(len).ToArray(), type);
-                position += len;
-            }
-            else
-            {
-                position++;
-            }
-            while ((position < ExtensionPayload.Length) && (ExtensionPayload[position] == 0))
-            {
-                position++;
-            }
-        }
-        invalid = false;
-        return ext;
-    }
-
+    /// <summary>
+    /// Parses the header extension elements in the one-byte or two-byte form from RFC 8285.
+    /// An extension block with any other profile is not parsed.
+    /// </summary>
     public List<RTPHeaderExtensionData> GetHeaderExtensions()
     {
 
@@ -232,38 +199,71 @@ public class RTPHeader
          */
 
         var extensions = new List<RTPHeaderExtensionData>();
-        RTPHeaderExtensionData extension = null;
-        var i = 0;
-        bool invalid = false;
-        if (ExtensionPayload != null)
-        {
-            while (i + 1 < ExtensionPayload.Length)
-            {
-                if (ExtensionProfile == ONE_BYTE_EXTENSION_PROFILE)
-                {
-                    var id = (ExtensionPayload[i] & 0xF0) >> 4;
-                    var len = (ExtensionPayload[i] & 0x0F) + 1;
-                    i++;
-                    extension = GetExtensionAtPosition(ref i, id, len, RTPHeaderExtensionType.OneByte, out invalid);
 
-                }
-                else if (ExtensionProfile == TWO_BYTE_EXTENSION_PROFILE)
+        bool isOneByte = ExtensionProfile == ONE_BYTE_EXTENSION_PROFILE;
+
+        // RFC 8285 Section 4.3: the low 4 bits of the two-byte profile are "appbits" and are ignored.
+        bool isTwoByte = (ExtensionProfile & 0xFFF0) == TWO_BYTE_EXTENSION_PROFILE;
+
+        if (ExtensionPayload == null || (!isOneByte && !isTwoByte))
+        {
+            // We don't recognize this extension, ignore it.
+            return extensions;
+        }
+
+        var type = isOneByte ? RTPHeaderExtensionType.OneByte : RTPHeaderExtensionType.TwoByte;
+        int i = 0;
+
+        while (i < ExtensionPayload.Length)
+        {
+            byte first = ExtensionPayload[i];
+
+            if (first == 0)
+            {
+                // RFC 8285 Section 4.1.2: a padding byte supplies no ID or length and is skipped.
+                i++;
+                continue;
+            }
+
+            int id;
+            int len;
+
+            if (isOneByte)
+            {
+                id = first >> 4;
+
+                // RFC 8285 Section 4.1.2 and 4.2: ID 0 with a non-zero length, and the reserved ID 15,
+                // end the processing of the whole extension block.
+                if (id == 0 || id == 15)
                 {
-                    var id = ExtensionPayload[i++];
-                    var len = ExtensionPayload[i++] + 1;
-                    extension = GetExtensionAtPosition(ref i, id, len, RTPHeaderExtensionType.TwoByte, out invalid);
-                }
-                else
-                {
-                    //We don't recognize this extension, ignore it
                     break;
                 }
 
-                if (!invalid && extension != null)
-                {
-                    extensions.Add(extension);
-                }
+                // The one-byte form's 4-bit length is the number of data bytes minus one.
+                len = (first & 0x0F) + 1;
+                i++;
             }
+            else
+            {
+                if (i + 1 >= ExtensionPayload.Length)
+                {
+                    break;
+                }
+
+                // The two-byte form's 8-bit length is the number of data bytes and can be 0.
+                id = first;
+                len = ExtensionPayload[i + 1];
+                i += 2;
+            }
+
+            if (i + len > ExtensionPayload.Length)
+            {
+                // The element runs past the end of the extension block.
+                break;
+            }
+
+            extensions.Add(new RTPHeaderExtensionData(id, ExtensionPayload.AsSpan(i, len).ToArray(), type));
+            i += len;
         }
 
         return extensions;

@@ -60,6 +60,16 @@ namespace SIPSorcery.Net
         /// </remarks>
         internal const uint SCTP_DEFAULT_MAX_MESSAGE_SIZE = 262144;
 
+        /// <summary>
+        /// The size a remote peer accepts when its SDP has no "max-message-size" attribute (RFC 8841 Section 6).
+        /// </summary>
+        internal const uint SCTP_REMOTE_DEFAULT_MAX_MESSAGE_SIZE = 65536;
+
+        /// <summary>
+        /// The largest message the remote peer accepts. It is the local limit until a remote description is applied.
+        /// </summary>
+        private uint _remoteMaxMessageSize = SCTP_DEFAULT_MAX_MESSAGE_SIZE;
+
         private static readonly ILogger logger = LogFactory.CreateLogger<RTCSctpTransport>();
 
         /// <summary>
@@ -86,12 +96,13 @@ namespace SIPSorcery.Net
         public RTCSctpTransportState state { get; private set; }
 
         /// <summary>
-        /// The maximum size of data that can be passed to RTCDataChannel's send() method.
+        /// The maximum size of data that can be passed to RTCDataChannel's send() method. It is the smaller
+        /// of the local limit and the limit the remote peer set in its SDP.
         /// </summary>
         /// <remarks>
         /// See https://www.w3.org/TR/webrtc/#sctp-transport-update-mms.
         /// </remarks>
-        public uint maxMessageSize => SCTP_DEFAULT_MAX_MESSAGE_SIZE;
+        public uint maxMessageSize => Math.Min(SCTP_DEFAULT_MAX_MESSAGE_SIZE, _remoteMaxMessageSize);
 
         /// <summary>
         /// The maximum number of data channel's that can be used simultaneously (where each
@@ -159,6 +170,28 @@ namespace SIPSorcery.Net
         }
 
         /// <summary>
+        /// Sets the largest message the remote peer accepts from the "max-message-size" attribute in its SDP,
+        /// as per https://www.w3.org/TR/webrtc/#sctp-transport-update-mms.
+        /// </summary>
+        /// <param name="hasAttribute">True if the remote SDP had the attribute. If not, 64 KiB applies.</param>
+        /// <param name="remoteMaxMessageSize">The attribute value. Zero means the remote peer has no limit.</param>
+        internal void UpdateRemoteMaxMessageSize(bool hasAttribute, long remoteMaxMessageSize)
+        {
+            if (!hasAttribute)
+            {
+                _remoteMaxMessageSize = SCTP_REMOTE_DEFAULT_MAX_MESSAGE_SIZE;
+            }
+            else if (remoteMaxMessageSize <= 0 || remoteMaxMessageSize > SCTP_DEFAULT_MAX_MESSAGE_SIZE)
+            {
+                _remoteMaxMessageSize = SCTP_DEFAULT_MAX_MESSAGE_SIZE;
+            }
+            else
+            {
+                _remoteMaxMessageSize = (uint)remoteMaxMessageSize;
+            }
+        }
+
+        /// <summary>
         /// Starts the SCTP transport receive thread.
         /// </summary>
         public void Start(DatagramTransport dtlsTransport, bool isDtlsClient)
@@ -198,6 +231,12 @@ namespace SIPSorcery.Net
                     if (state == RTCSctpTransportState.Connected)
                     {
                         RTCSctpAssociation?.Shutdown();
+                    }
+                    else
+                    {
+                        // If not connected (e.g. still in Connecting state), Shutdown() won't be called
+                        // which means the data sender thread won't be stopped. Abort ensures cleanup.
+                        RTCSctpAssociation?.Abort(new SctpErrorUserInitiatedAbort { AbortReason = "SCTP transport closing." });
                     }
                     _isClosed = true;
                 }
@@ -257,9 +296,9 @@ namespace SIPSorcery.Net
                 Tag = RTCSctpAssociation.VerificationTag,
                 TSN = RTCSctpAssociation.TSN,
                 ARwnd = SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW,
-                CreatedAt = DateTime.Now.ToString("o"),
+                CreatedAt = DateTime.UtcNow,
                 Lifetime = DEFAULT_COOKIE_LIFETIME_SECONDS + lifeTimeExtension,
-                HMAC = string.Empty
+                HMAC = null
             };
 
             return cookie;
@@ -341,6 +380,17 @@ namespace SIPSorcery.Net
                     // Treat application exceptions as recoverable, things like SCTP packet parse failures.
                     logger.LogWarning("SCTP error processing RTCSctpTransport receive. {Message}", appExcp.Message);
                 }
+                catch (Exception parseExcp) when (parseExcp is IndexOutOfRangeException || parseExcp is ArgumentException)
+                {
+                    // Defence in depth for the same class of failure. Malformed input reaching a parser that
+                    // indexes the receive buffer without its own length check surfaces as one of these rather
+                    // than as an ApplicationException, and the generic handler below would break out of the
+                    // loop and end the receive thread for good. A single bad packet from the remote party must
+                    // not cost the association, so drop it and carry on. Anything that genuinely leaves the
+                    // transport unusable will fail again on the next iteration through the socket or DTLS
+                    // exception paths.
+                    logger.LogWarning(parseExcp, "SCTP error parsing packet received on RTCSctpTransport, packet dropped. {Message}", parseExcp.Message);
+                }
                 catch (TlsFatalAlert alert) when (alert.InnerException is SocketException)
                 {
                     var sockExcp = alert.InnerException as SocketException;
@@ -372,10 +422,10 @@ namespace SIPSorcery.Net
         /// <param name="length">The number of bytes to send.</param>
         public override void Send(string associationID, byte[] buffer, int offset, int length)
         {
-            if (length > maxMessageSize)
+            // This is an SCTP packet, not a data channel message, so the remote peer's message size limit does not apply.
+            if (length > SCTP_DEFAULT_MAX_MESSAGE_SIZE)
             {
-                throw new ApplicationException($"RTCSctpTransport was requested to send data of length {length} " +
-                    $" that exceeded the maximum allowed message size of {maxMessageSize}.");
+                throw new ApplicationException($"RTCSctpTransport was requested to send data of length {length}  that exceeded the maximum allowed message size of {SCTP_DEFAULT_MAX_MESSAGE_SIZE}.");
             }
 
             if (!_isClosed)

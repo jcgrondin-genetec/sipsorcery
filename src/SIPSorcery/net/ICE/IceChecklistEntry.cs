@@ -19,6 +19,7 @@ using System.Linq;
 using System.Net;
 using System.Text;
 using Microsoft.Extensions.Logging;
+using System.Buffers.Binary;
 using SIPSorcery.Sys;
 
 namespace SIPSorcery.Net
@@ -231,6 +232,68 @@ namespace SIPSorcery.Net
         public DateTime LastBindingRequestReceivedAt { get; set; }
 
         /// <summary>
+        /// Set when the remote peer has sent a binding request with the USE-CANDIDATE attribute
+        /// for this entry. Distinct from <see cref="Nominated"/>, which marks the entry in use:
+        /// a controlling peer may nominate several entries, and only verified ones are used.
+        /// </summary>
+        public bool RemoteNominated { get; set; }
+
+        /// <summary>
+        /// When a check of ours on this entry was last answered, whether the entry is
+        /// nominated or not. Compared with <see cref="LastCheckSentAt"/> it tells whether
+        /// the entry still answers.
+        /// </summary>
+        public DateTime LastResponseAt { get; set; } = DateTime.MinValue;
+
+        /// <summary>
+        /// When the first of our checks still unanswered was sent, the periodic ones on the
+        /// nominated entry included: later checks do not move it, so an entry that has
+        /// stopped answering cannot stay in grace by being checked again.
+        /// </summary>
+        public DateTime UnansweredSince { get; set; } = DateTime.MinValue;
+
+        /// <summary>
+        /// Every connectivity check sent on this entry, the periodic ones on a nominated entry
+        /// included. Unlike <see cref="ChecksSent"/>, which goes back to zero when a check is
+        /// answered, this only ever counts up. For diagnostics.
+        /// </summary>
+        public int TotalChecksSent { get; private set; }
+
+        /// <summary>
+        /// The success responses received to our connectivity checks on this entry. For diagnostics.
+        /// </summary>
+        public int ResponsesReceived { get; private set; }
+
+        /// <summary>
+        /// The connectivity checks (binding requests) the remote peer has sent on this entry. For
+        /// diagnostics: checks arriving with none of ours answered points at a firewall on our side
+        /// of the path, or theirs letting nothing in.
+        /// </summary>
+        public int BindingRequestsReceived { get; internal set; }
+
+        /// <summary>
+        /// The round trip time of the most recent connectivity check on this entry to be answered,
+        /// or null if none has been. Only a response to the latest check counts, so a late answer to
+        /// an earlier check (which would be timed from the wrong send) is not measured.
+        /// </summary>
+        public TimeSpan? RoundTripTime { get; private set; }
+
+        /// <summary>
+        /// Records a check sent on this entry: <see cref="LastCheckSentAt"/>, and
+        /// <see cref="UnansweredSince"/> unless a check is already outstanding.
+        /// </summary>
+        internal void MarkCheckSent()
+        {
+            var now = DateTime.Now;
+            TotalChecksSent++;
+            if (UnansweredSince == DateTime.MinValue || LastResponseAt >= UnansweredSince)
+            {
+                UnansweredSince = now;
+            }
+            LastCheckSentAt = now;
+        }
+
+        /// <summary>
         /// Creates a new entry for the ICE session checklist.
         /// </summary>
         /// <param name="localCandidate">The local candidate for the checklist pair.</param>
@@ -310,7 +373,7 @@ namespace SIPSorcery.Net
                 if (lifetime != null)
                 {
                     LocalCandidate.IceServer.TurnTimeToExpiry = DateTime.Now +
-                                                               TimeSpan.FromSeconds(BitConverter.ToUInt32(lifetime.Value.FluentReverse().ToArray(), 0));
+                                                               TimeSpan.FromSeconds(BinaryPrimitives.ReadUInt32BigEndian(lifetime.Value));
                 }
             }
             else if (stunResponse.Header.MessageType == STUNMessageTypesEnum.RefreshErrorResponse)
@@ -319,6 +382,15 @@ namespace SIPSorcery.Net
             }
             else if (stunResponse.Header.MessageType == STUNMessageTypesEnum.BindingSuccessResponse)
             {
+                LastResponseAt = DateTime.Now;
+                ResponsesReceived++;
+
+                if (LastCheckSentAt != DateTime.MinValue && stunResponse.Header.TransactionId != null &&
+                    Encoding.ASCII.GetString(stunResponse.Header.TransactionId) == RequestTransactionID)
+                {
+                    RoundTripTime = LastResponseAt - LastCheckSentAt;
+                }
+
                 if (Nominated)
                 {
                     // If the candidate has been nominated then this is a response to a periodic
@@ -355,9 +427,35 @@ namespace SIPSorcery.Net
             }
             else if (stunResponse.Header.MessageType == STUNMessageTypesEnum.CreatePermissionErrorResponse)
             {
-                logger.LogWarning("ICE RTP channel TURN Create Permission error response was received from {RemoteEndPoint}.", remoteEndPoint);
-                TurnPermissionsResponseAt = DateTime.Now;
-                State = retry ? State : ChecklistEntryState.Failed;
+                var errCodeAttribute = stunResponse.Attributes.FirstOrDefault(x => x.AttributeType == STUNAttributeTypesEnum.ErrorCode) as STUNErrorCodeAttribute;
+
+                if (retry)
+                {
+                    // A 401 Unauthorized / 438 Stale Nonce challenge: the authentication fields were
+                    // refreshed above. Leave TurnPermissionsResponseAt unset and the State unchanged
+                    // so the permission is re-sent with the new nonce (a fresh transaction ID is
+                    // generated on the re-send). The re-send is bounded by MAX_REQUESTS, see
+                    // RtpIceChannel, so it cannot loop forever.
+                    logger.LogDebug("ICE RTP channel re-sending TURN Create Permission after auth challenge {ErrorCode} from {RemoteEndPoint} for peer {Peer}.",
+                        errCodeAttribute?.ErrorCode, remoteEndPoint, RemoteCandidate?.DestinationEndPoint);
+                }
+                else
+                {
+                    // A non-auth error (e.g. 403 Forbidden, which a public TURN service such as
+                    // Cloudflare returns when asked to create a permission for a private/RFC1918 peer
+                    // address) is terminal for this candidate pair.
+                    if (errCodeAttribute != null)
+                    {
+                        logger.LogWarning("ICE RTP channel TURN Create Permission error response {ErrorCode} {ReasonPhrase} was received from {RemoteEndPoint} for peer {Peer}.",
+                            errCodeAttribute.ErrorCode, errCodeAttribute.ReasonPhrase, remoteEndPoint, RemoteCandidate?.DestinationEndPoint);
+                    }
+                    else
+                    {
+                        logger.LogWarning("ICE RTP channel TURN Create Permission error response was received from {RemoteEndPoint} for peer {Peer}.", remoteEndPoint, RemoteCandidate?.DestinationEndPoint);
+                    }
+                    TurnPermissionsResponseAt = DateTime.Now;
+                    State = ChecklistEntryState.Failed;
+                }
             }
             else
             {

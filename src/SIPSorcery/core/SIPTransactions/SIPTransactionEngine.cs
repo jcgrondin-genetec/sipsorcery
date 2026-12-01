@@ -141,7 +141,7 @@ namespace SIPSorcery.SIP
         public SIPTransaction GetTransaction(SIPRequest sipRequest)
         {
             // The branch is mandatory but it doesn't stop some UA's not setting it.
-            if (sipRequest.Header.Vias.TopViaHeader.Branch == null || sipRequest.Header.Vias.TopViaHeader.Branch.Trim().Length == 0)
+            if (string.IsNullOrWhiteSpace(sipRequest.Header.Vias.TopViaHeader.Branch))
             {
                 return null;
             }
@@ -231,7 +231,7 @@ namespace SIPSorcery.SIP
 
         public SIPTransaction GetTransaction(SIPResponse sipResponse)
         {
-            if (sipResponse.Header.Vias.TopViaHeader.Branch == null || sipResponse.Header.Vias.TopViaHeader.Branch.Trim().Length == 0)
+            if (string.IsNullOrWhiteSpace(sipResponse.Header.Vias.TopViaHeader.Branch))
             {
                 return null;
             }
@@ -686,6 +686,15 @@ namespace SIPSorcery.SIP
                                 // INVITE requests that have been ringing too long. This can apply to both
                                 // client and server INVITE transactions.
                                 transaction.Expire(now);
+                                expiredTransactionIds.Add(transaction.TransactionId);
+                            }
+                        }
+                        else if (transaction.TransactionState == SIPTransactionStatesEnum.Cancelled)
+                        {
+                            var cancelledAt = (transaction.CancelledAt == DateTime.MinValue) ? transaction.Created : transaction.CancelledAt;
+
+                            if (now.Subtract(cancelledAt).TotalMilliseconds >= m_t6)
+                            {
                                 expiredTransactionIds.Add(transaction.TransactionId);
                             }
                         }

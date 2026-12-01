@@ -21,6 +21,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -84,7 +85,7 @@ namespace SIPSorcery.SIP
         /// List of the SIP channels that have been opened and are under management by this instance.
         /// The dictionary key is channel ID (previously was a serialised SIP end point).
         /// </summary>
-        private ConcurrentDictionary<string, SIPChannel> m_sipChannels = new ConcurrentDictionary<string, SIPChannel>();
+        private ConcurrentDictionary<string, ISIPChannel> m_sipChannels = new ConcurrentDictionary<string, ISIPChannel>();
 
         internal SIPTransactionEngine m_transactionEngine;
 
@@ -255,9 +256,9 @@ namespace SIPSorcery.SIP
         /// <summary>
         /// Adds additional SIP Channels to the transport layer.
         /// </summary>
-        public void AddSIPChannel(List<SIPChannel> sipChannels)
+        public void AddSIPChannel(List<ISIPChannel> sipChannels)
         {
-            foreach (SIPChannel sipChannel in sipChannels)
+            foreach (ISIPChannel sipChannel in sipChannels)
             {
                 AddSIPChannel(sipChannel);
             }
@@ -266,7 +267,7 @@ namespace SIPSorcery.SIP
         /// <summary>
         /// Adds an additional SIP Channel to the transport layer.
         /// </summary>
-        public void AddSIPChannel(SIPChannel sipChannel)
+        public void AddSIPChannel(ISIPChannel sipChannel)
         {
             try
             {
@@ -298,7 +299,7 @@ namespace SIPSorcery.SIP
         /// Removes a single SIP channel from the transport layer.
         /// </summary>
         /// <param name="sipChannel">The SIP channel to remove.</param>
-        public void RemoveSIPChannel(SIPChannel sipChannel)
+        public void RemoveSIPChannel(ISIPChannel sipChannel)
         {
             if (m_sipChannels.ContainsKey(sipChannel.ID))
             {
@@ -320,7 +321,7 @@ namespace SIPSorcery.SIP
                 m_transactionEngine?.Shutdown();
                 m_transactionEngine?.Dispose();
 
-                foreach (SIPChannel channel in m_sipChannels.Values)
+                foreach (ISIPChannel channel in m_sipChannels.Values)
                 {
                     channel.Close();
                 }
@@ -345,7 +346,7 @@ namespace SIPSorcery.SIP
         /// <param name="localEndPoint">The local end point the message was received on.</param>
         /// <param name="remoteEndPoint">The remote end point the message came from.</param>
         /// <param name="buffer">A buffer containing the received message.</param>
-        public Task ReceiveMessage(SIPChannel sipChannel, SIPEndPoint localEndPoint, SIPEndPoint remoteEndPoint, byte[] buffer)
+        public Task ReceiveMessage(ISIPChannel sipChannel, SIPEndPoint localEndPoint, SIPEndPoint remoteEndPoint, byte[] buffer)
         {
             try
             {
@@ -402,7 +403,7 @@ namespace SIPSorcery.SIP
                 // If this stack's route URI is being used as the request URI then it will have the loose route parameter (see remarks step 2).
                 if (sipRequest.URI.Parameters.Has(m_looseRouteParameter))
                 {
-                    foreach (SIPChannel sipChannel in m_sipChannels.Values)
+                    foreach (ISIPChannel sipChannel in m_sipChannels.Values)
                     {
                         if (sipChannel.IsChannelSocket(sipRequest.URI.Host))
                         {
@@ -420,7 +421,7 @@ namespace SIPSorcery.SIP
                     // Check whether the top route header belongs to this proxy (see remarks step 3).
                     if (!sipRequest.Header.Routes.TopRoute.IsStrictRouter)
                     {
-                        foreach (SIPChannel sipChannel in m_sipChannels.Values)
+                        foreach (ISIPChannel sipChannel in m_sipChannels.Values)
                         {
                             // TODO: For IPAddress.Any have to check all available IP addresses not just listening one.
                             if (sipChannel.IsChannelSocket(sipRequest.Header.Routes.TopRoute.URI.Host))
@@ -473,7 +474,7 @@ namespace SIPSorcery.SIP
                 return Task.FromResult(SocketError.Success);
             }
 
-            SIPChannel sipChannel = m_sipChannels[localSIPEndPoint.ChannelID];
+            ISIPChannel sipChannel = m_sipChannels[localSIPEndPoint.ChannelID];
             return sipChannel.SendAsync(dstEndPoint, buffer, false, localSIPEndPoint.ConnectionID);
         }
 
@@ -568,7 +569,7 @@ namespace SIPSorcery.SIP
                 return Task.FromResult(SocketError.Success);
             }
 
-            SIPChannel sipChannel = GetSIPChannelForDestination(dstEndPoint.Protocol, dstEndPoint.GetIPEndPoint(), sipRequest.SendFromHintChannelID, false);
+            ISIPChannel sipChannel = GetSIPChannelForDestination(dstEndPoint.Protocol, dstEndPoint.GetIPEndPoint(), sipRequest.SendFromHintChannelID, false);
             SIPEndPoint sendFromSIPEndPoint = sipChannel.GetLocalSIPEndPointForDestination(dstEndPoint);
 
             // Optional callback to allow the application to customise the outgoing SIP Request's headers.
@@ -589,7 +590,7 @@ namespace SIPSorcery.SIP
         /// <param name="sipChannel">The SIP channel to use to send the SIP request.</param>
         /// <param name="dstEndPoint">The destination to send the SIP request to.</param>
         /// <param name="sipRequest">The SIP request to send.</param>
-        private Task<SocketError> SendRequestAsync(SIPChannel sipChannel, SIPEndPoint sendFromSIPEndPoint, SIPEndPoint dstEndPoint, SIPRequest sipRequest)
+        private Task<SocketError> SendRequestAsync(ISIPChannel sipChannel, SIPEndPoint sendFromSIPEndPoint, SIPEndPoint dstEndPoint, SIPRequest sipRequest)
         {
             if (sipChannel == null)
             {
@@ -613,9 +614,18 @@ namespace SIPSorcery.SIP
 
             SIPRequestOutTraceEvent?.Invoke(sendFromSIPEndPoint, dstEndPoint, sipRequest);
 
-            if (sipChannel.IsSecure)
+            // The client web socket channel serves both ws and wss destinations, so whether a secure send is required
+            // can't be determined from the channel alone and the destination protocol has to be taken into account.
+            if (sipChannel.IsSecure || dstEndPoint.Protocol == SIPProtocolsEnum.wss)
             {
-                return sipChannel.SendSecureAsync(dstEndPoint, sipRequest.GetBytes(), sipRequest.URI.HostAddress, true, sipRequest.SendFromHintConnectionID);
+                // The certificate name needs to match the host the connection is actually being made to. When a route
+                // set is present the destination end point was resolved from the top route, not the request URI, so
+                // it's the top route's host that will be presented in the server's certificate.
+                var routeSet = sipRequest.Header.Routes;
+                string serverCertificateName = (routeSet != null && routeSet.Length > 0) ?
+                    routeSet.TopRoute.URI.HostAddress : sipRequest.URI.HostAddress;
+
+                return sipChannel.SendSecureAsync(dstEndPoint, sipRequest.GetBytes(), serverCertificateName, true, sipRequest.SendFromHintConnectionID);
             }
             else
             {
@@ -750,7 +760,7 @@ namespace SIPSorcery.SIP
             else
             {
                 // Once the destination is known determine the local SIP channel to reach it.
-                SIPChannel sendFromChannel = GetSIPChannelForDestination(dstEndPoint.Protocol, dstEndPoint.GetIPEndPoint(), sipResponse.SendFromHintChannelID, true);
+                ISIPChannel sendFromChannel = GetSIPChannelForDestination(dstEndPoint.Protocol, dstEndPoint.GetIPEndPoint(), sipResponse.SendFromHintChannelID, true);
 
                 if (sendFromChannel == null)
                 {
@@ -788,7 +798,7 @@ namespace SIPSorcery.SIP
         /// <param name="sendFromSIPEndPoint">The IP end point the request or response is being sent from.</param>
         /// <param name="header">The SIP header object to apply the adjustments to. The header object will be updated
         /// in place with any header adjustments.</param>
-        private SIPHeader AdjustHeadersForEndPoint(SIPEndPoint sendFromSIPEndPoint, SIPHeader header)
+        internal SIPHeader AdjustHeadersForEndPoint(SIPEndPoint sendFromSIPEndPoint, SIPHeader header)
         {
             IPEndPoint sendFromEndPoint = sendFromSIPEndPoint.GetIPEndPoint();
 
@@ -818,8 +828,11 @@ namespace SIPSorcery.SIP
             }
 
             // Contact header.
-            if (header.Contact != null && header.Contact.Count == 1)
+            if (header is { Contact: { Count: 1 } })
             {
+                Debug.Assert(header.Contact.Count == 1);
+                var contactHeader = header.Contact[0];
+
                 if (!string.IsNullOrEmpty(ContactHost))
                 {
                     // A custom ContactHost will always take precedence.
@@ -827,27 +840,34 @@ namespace SIPSorcery.SIP
                     if (IPAddress.TryParse(ContactHost, out _))
                     {
                         // If the custom host is an IP address include the port number that's being used for the send.
-                        copy.Contact.Single().ContactURI.Host = ContactHost + ":" + sendFromEndPoint.Port.ToString();
+                        Debug.Assert(copy.Contact.Count == 1);
+                        copy.Contact[0].ContactURI.Host = $"{ContactHost}:{sendFromEndPoint.Port.ToString()}";
                     }
                     else
                     {
-                        copy.Contact.Single().ContactURI.Host = ContactHost;
+                        Debug.Assert(copy.Contact.Count == 1);
+                        copy.Contact[0].ContactURI.Host = ContactHost;
                     }
                 }
-                else if (header.Contact.Single().ContactURI.Host.StartsWith(IPAddress.Any.ToString()) ||
-                    header.Contact.Single().ContactURI.Host.StartsWith(IPAddress.IPv6Any.ToString()))
+                else
                 {
-                    copy = copy ?? header.Copy();
-                    copy.Contact.Single().ContactURI.Host = sendFromEndPoint.ToString();
+                    if (contactHeader.ContactURI.Host.StartsWith(IPAddress.Any.ToString()) ||
+                        contactHeader.ContactURI.Host.StartsWith(IPAddress.IPv6Any.ToString()))
+                    {
+                        copy = copy ?? header.Copy();
+                        Debug.Assert(copy.Contact.Count == 1);
+                        copy.Contact[0].ContactURI.Host = sendFromEndPoint.ToString();
+                    }
                 }
 
-                if (header.Contact.Single().ContactURI.Scheme == SIPSchemesEnum.sip &&
+                if (contactHeader.ContactURI.Scheme == SIPSchemesEnum.sip &&
                     sendFromSIPEndPoint.Protocol != SIPProtocolsEnum.udp &&
                     header.CSeqMethod != SIPMethodsEnum.REGISTER)
                 {
                     // REGISTER requests need the option to overrule the scheme if the caller so chooses.
                     copy = copy ?? header.Copy();
-                    copy.Contact.Single().ContactURI.Protocol = sendFromSIPEndPoint.Protocol;
+                    Debug.Assert(copy.Contact.Count == 1);
+                    copy.Contact[0].ContactURI.Protocol = sendFromSIPEndPoint.Protocol;
                 }
             }
 
@@ -899,7 +919,7 @@ namespace SIPSorcery.SIP
         /// <param name="remoteEndPoint">The remote end point the message came from.</param>
         /// <param name="buffer">The raw message received.</param>
         private Task<SocketError> SIPMessageReceived(
-            SIPChannel sipChannel,
+            ISIPChannel sipChannel,
             SIPEndPoint localEndPoint,
             SIPEndPoint remoteEndPoint,
             byte[] buffer)
@@ -920,8 +940,8 @@ namespace SIPSorcery.SIP
                         // Treat all messages that don't match STUN requests as SIP.
                         if (buffer.Length > SIPConstants.SIP_MAXIMUM_RECEIVE_LENGTH)
                         {
-                            string rawErrorMessage = m_sipEncoding.GetString(buffer, 0, 1024) + "\r\n..truncated";
-                            SIPBadRequestInTraceEvent?.Invoke(localEndPoint, remoteEndPoint, "SIP message too large, " + buffer.Length + " bytes, maximum allowed is " + SIPConstants.SIP_MAXIMUM_RECEIVE_LENGTH + " bytes.", SIPValidationFieldsEnum.Request, rawErrorMessage);
+                            string rawErrorMessage = $"{m_sipEncoding.GetString(buffer, 0, 1024)}\r\n..truncated";
+                            SIPBadRequestInTraceEvent?.Invoke(localEndPoint, remoteEndPoint, $"SIP message too large, {buffer.Length} bytes, maximum allowed is {SIPConstants.SIP_MAXIMUM_RECEIVE_LENGTH} bytes.", SIPValidationFieldsEnum.Request, rawErrorMessage);
                             SIPResponse tooLargeResponse = SIPResponse.GetResponse(localEndPoint, remoteEndPoint, SIPResponseStatusCodesEnum.MessageTooLarge, null);
                             return SendResponseAsync(tooLargeResponse);
                         }
@@ -1012,7 +1032,7 @@ namespace SIPSorcery.SIP
                                                 }
                                                 else
                                                 {
-                                                    SIPBadRequestInTraceEvent?.Invoke(localEndPoint, remoteEndPoint, "ACK received on " + requestTransaction.TransactionState + " transaction, ignoring.", SIPValidationFieldsEnum.Request, null);
+                                                    SIPBadRequestInTraceEvent?.Invoke(localEndPoint, remoteEndPoint, $"ACK received on {requestTransaction.TransactionState} transaction, ignoring.", SIPValidationFieldsEnum.Request, null);
                                                 }
                                             }
                                             else if (sipRequest.Method == SIPMethodsEnum.PRACK)
@@ -1023,7 +1043,10 @@ namespace SIPSorcery.SIP
                                             else if (sipRequest.Method == SIPMethodsEnum.INVITE && (requestTransaction.TransactionState == SIPTransactionStatesEnum.Trying ||
                                                 requestTransaction.TransactionState == SIPTransactionStatesEnum.Proceeding))
                                             {
-                                                return SendResponseAsync(requestTransaction.UnreliableProvisionalResponse);
+                                                if (requestTransaction.UnreliableProvisionalResponse != null)
+                                                {
+                                                    return SendResponseAsync(requestTransaction.UnreliableProvisionalResponse);
+                                                }
                                             }
                                             else
                                             {
@@ -1107,7 +1130,7 @@ namespace SIPSorcery.SIP
             catch (Exception excp)
             {
                 logger.LogError(excp, "Exception SIPMessageReceived. {ErrorMessage}", excp.Message);
-                SIPBadRequestInTraceEvent?.Invoke(localEndPoint, remoteEndPoint, "Exception SIPTransport. " + excp.Message, SIPValidationFieldsEnum.Unknown, rawSIPMessage);
+                SIPBadRequestInTraceEvent?.Invoke(localEndPoint, remoteEndPoint, $"Exception SIPTransport. {excp.Message}", SIPValidationFieldsEnum.Unknown, rawSIPMessage);
                 return Task.FromResult(SocketError.Fault);
             }
         }
@@ -1123,7 +1146,7 @@ namespace SIPSorcery.SIP
         /// <param name="isForResponse">True if the channel is needed for a SIP response. New channels will not be
         /// created to send responses.</param>
         /// <returns>If found a SIP channel or null if not.</returns>
-        private SIPChannel GetSIPChannelForDestination(SIPProtocolsEnum protocol, IPEndPoint dst, string channelIDHint, bool isForResponse)
+        private ISIPChannel GetSIPChannelForDestination(SIPProtocolsEnum protocol, IPEndPoint dst, string channelIDHint, bool isForResponse)
         {
             if (m_sipChannels == null || m_sipChannels.Count == 0)
             {
@@ -1212,7 +1235,7 @@ namespace SIPSorcery.SIP
         /// <param name="protocol">The SIP protocol to find a match for.</param>
         /// <param name="listeningAddress">The listening IP address to find a match for.</param>
         /// <returns>A SIP channel if a match is found or null if not.</returns>
-        private SIPChannel GetSIPChannel(SIPProtocolsEnum protocol, IPAddress listeningAddress)
+        private ISIPChannel GetSIPChannel(SIPProtocolsEnum protocol, IPAddress listeningAddress)
         {
             if (m_sipChannels.Any(x => x.Value.IsProtocolSupported(protocol) && listeningAddress.Equals(x.Value.ListeningIPAddress)))
             {
@@ -1231,7 +1254,7 @@ namespace SIPSorcery.SIP
         /// Gets a list of this transport's SIP channels.
         /// </summary>
         /// <returns>A list of SIP channels.</returns>
-        public List<SIPChannel> GetSIPChannels()
+        public List<ISIPChannel> GetSIPChannels()
         {
             return m_sipChannels.Select(x => x.Value).ToList();
         }
@@ -1270,9 +1293,9 @@ namespace SIPSorcery.SIP
         /// <param name="port">Optional. If specified channels that open a listener will attempt to 
         /// use this port.</param>
         /// <returns>A SIP channel if it was possible to create or null if not.</returns>
-        public SIPChannel CreateChannel(SIPProtocolsEnum protocol, AddressFamily addressFamily, int port = 0)
+        public ISIPChannel CreateChannel(SIPProtocolsEnum protocol, AddressFamily addressFamily, int port = 0)
         {
-            SIPChannel sipChannel = null;
+            ISIPChannel sipChannel = null;
             IPAddress localAddress = (addressFamily == AddressFamily.InterNetworkV6) ? IPAddress.IPv6Any : IPAddress.Any;
 
             switch (protocol)

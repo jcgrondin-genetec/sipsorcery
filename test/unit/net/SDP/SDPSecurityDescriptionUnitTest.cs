@@ -1,7 +1,10 @@
 ﻿using System;
+using System.Linq;
 using System.Text;
 using Microsoft.Extensions.Logging;
+using Polyfills;
 using SIPSorcery.SIP;
+using SIPSorcery.UnitTests;
 using Xunit;
 
 namespace SIPSorcery.Net.UnitTests
@@ -21,8 +24,8 @@ namespace SIPSorcery.Net.UnitTests
         [Fact]
         public void ParseTest()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             SDPSecurityDescription c1 = SDPSecurityDescription.Parse("a=crypto:1 AES_CM_128_HMAC_SHA1_80  inline:WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz|2^20|1:4    FEC_ORDER=FEC_SRTP");
             Assert.Equal("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz|2^20|1:4 FEC_ORDER=FEC_SRTP", c1.ToString());
@@ -157,50 +160,223 @@ namespace SIPSorcery.Net.UnitTests
             Assert.Throws<FormatException>(() => SDPSecurityDescription.Parse("a=crypto:1 1 inline:PS1uQCVeeCFCanVmcjkpPywjNWhcYD0mXXtxaVBR|2^20|1:4"));
         }
 
+        /// <summary>
+        /// Each supported suite extracts the exact key and salt from both parser overloads.
+        /// </summary>
+        [Theory]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AES_CM_128_HMAC_SHA1_80, 16, 14)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AES_CM_128_HMAC_SHA1_32, 16, 14)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.F8_128_HMAC_SHA1_80, 16, 14)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AEAD_AES_128_GCM, 16, 12)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AEAD_AES_256_GCM, 32, 12)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AES_192_CM_HMAC_SHA1_80, 24, 14)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AES_192_CM_HMAC_SHA1_32, 24, 14)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AES_CM_192_HMAC_SHA1_80, 24, 14)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AES_CM_192_HMAC_SHA1_32, 24, 14)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AES_256_CM_HMAC_SHA1_80, 32, 14)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AES_256_CM_HMAC_SHA1_32, 32, 14)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AES_CM_256_HMAC_SHA1_80, 32, 14)]
+        [InlineData(SDPSecurityDescription.CryptoSuites.AES_CM_256_HMAC_SHA1_32, 32, 14)]
+        public void KeyParameterTryParse_SupportedSuite_DecodesExactKeyAndSalt(
+            SDPSecurityDescription.CryptoSuites suite, int keyLength, int saltLength)
+        {
+            // Arrange
+
+            var material = Enumerable.Range(0, keyLength + saltLength).Select(value => (byte)value).ToArray();
+            var keyText = "inline:" + Convert.ToBase64String(material);
+
+            // Act
+
+            var parsedString = SDPSecurityDescription.KeyParameter.TryParse(keyText, out var fromString, suite);
+            var parsedSpan = SDPSecurityDescription.KeyParameter.TryParse(keyText.AsSpan(), out var fromSpan, suite);
+
+            // Assert
+
+            Assert.True(parsedString);
+            Assert.True(parsedSpan);
+            Assert.Equal(material.Take(keyLength), fromString.Key);
+            Assert.Equal(material.Skip(keyLength), fromString.Salt);
+            Assert.Equal(fromString.Key, fromSpan.Key);
+            Assert.Equal(fromString.Salt, fromSpan.Salt);
+        }
+
+        /// <summary>
+        /// Extra decoded bytes are still ignored, including inputs larger than stack scratch space.
+        /// </summary>
+        [Theory]
+        [InlineData(31)]
+        [InlineData(46)]
+        [InlineData(63)]
+        [InlineData(64)]
+        [InlineData(65)]
+        [InlineData(256)]
+        [InlineData(4096)]
+        public void KeyParameterTryParse_ExtraKeyMaterial_IgnoresTrailingBytes(int materialLength)
+        {
+            // Arrange
+
+            var material = Enumerable.Range(0, materialLength).Select(value => (byte)(value % 256)).ToArray();
+            var keyText = "inline:" + Convert.ToBase64String(material);
+
+            // Act
+
+            var parsed = SDPSecurityDescription.KeyParameter.TryParse(keyText.AsSpan(), out var keyParameter);
+
+            // Assert
+
+            Assert.True(parsed);
+            Assert.Equal(material.Take(16), keyParameter.Key);
+            Assert.Equal(material.Skip(16).Take(14), keyParameter.Salt);
+        }
+
+        /// <summary>
+        /// Invalid suffixes reject partially decoded material on stack and pooled paths.
+        /// </summary>
+        [Theory]
+        [InlineData(30, "!")]
+        [InlineData(30, "=")]
+        [InlineData(30, "A")]
+        [InlineData(96, "!")]
+        [InlineData(96, "=")]
+        [InlineData(96, "A")]
+        public void KeyParameterTryParse_InvalidBase64_ReturnsFalse(int materialLength, string invalidSuffix)
+        {
+            // Arrange
+
+            var keyText = "inline:" + Convert.ToBase64String(new byte[materialLength]) + invalidSuffix;
+
+            // Act
+
+            var parsed = SDPSecurityDescription.KeyParameter.TryParse(keyText.AsSpan(), out var keyParameter);
+
+            // Assert
+
+            Assert.False(parsed);
+            Assert.Null(keyParameter);
+        }
+
+        /// <summary>
+        /// Valid Base64 must decode to enough bytes for both the key and salt.
+        /// </summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(16)]
+        [InlineData(29)]
+        public void KeyParameterTryParse_ShortKeyMaterial_ReturnsFalse(int materialLength)
+        {
+            // Arrange
+
+            var keyText = "inline:" + Convert.ToBase64String(new byte[materialLength]);
+
+            // Act
+
+            var parsed = SDPSecurityDescription.KeyParameter.TryParse(keyText.AsSpan(), out var keyParameter);
+
+            // Assert
+
+            Assert.False(parsed);
+            Assert.Null(keyParameter);
+        }
+
+        /// <summary>
+        /// Lifetime and MKI fields remain optional and retain support for either ordering.
+        /// </summary>
+        [Theory]
+        [InlineData("", 0UL, 0U, 0U)]
+        [InlineData("|2^20", 1048576UL, 0U, 0U)]
+        [InlineData("|1:4", 0UL, 1U, 4U)]
+        [InlineData("|2^20|1:4", 1048576UL, 1U, 4U)]
+        [InlineData("|1:4|2^20", 1048576UL, 1U, 4U)]
+        public void KeyParameterTryParse_OptionalFields_PreservesValues(
+            string optionalFields, ulong expectedLifetime, uint expectedMkiValue, uint expectedMkiLength)
+        {
+            // Arrange
+
+            const string base64 = "PS1uQCVeeCFCanVmcjkpPywjNWhcYD0mXXtxaVBR";
+            var keyText = "inline:" + base64 + optionalFields;
+
+            // Act
+
+            var parsed = SDPSecurityDescription.KeyParameter.TryParse(keyText.AsSpan(), out var keyParameter);
+
+            // Assert
+
+            Assert.True(parsed);
+            Assert.Equal(base64, keyParameter.KeySaltBase64);
+            Assert.Equal(expectedLifetime, keyParameter.LifeTime);
+            Assert.Equal(expectedMkiValue, keyParameter.MkiValue);
+            Assert.Equal(expectedMkiLength, keyParameter.MkiLength);
+        }
+
+        /// <summary>
+        /// Undefined crypto suites cannot produce decoded key parameters.
+        /// </summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(-1)]
+        [InlineData(int.MaxValue)]
+        public void KeyParameterTryParse_UnknownSuite_ReturnsFalse(int suite)
+        {
+            // Arrange
+
+            const string keyText = "inline:PS1uQCVeeCFCanVmcjkpPywjNWhcYD0mXXtxaVBR";
+
+            // Act
+
+            var parsed = SDPSecurityDescription.KeyParameter.TryParse(
+                keyText.AsSpan(), out var keyParameter, (SDPSecurityDescription.CryptoSuites)suite);
+
+            // Assert
+
+            Assert.False(parsed);
+            Assert.Null(keyParameter);
+        }
+
         [Fact]
         public void ParseCryptoSIPMessage()
         {
-            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
-            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.LogDebug("--> {MethodName}", TestHelper.GetCurrentMethodName());
+            logger.BeginScope(TestHelper.GetCurrentMethodName());
 
             string sipMsg =
-            "INVITE sip:33@10.2.0.110:5061;transport=tls SIP/2.0" + CRLF +
-            "Via: SIP/2.0/TLS 10.2.19.102:58179;rport;branch=z9hG4bKPj9893426a070f4c26ab494ceb746836a6" + CRLF +
-            "Max-Forwards: 70" + CRLF +
-            "From: <sip:a@10.2.0.110>;tag=b0d60b9dda9043818dea1f0e8ff9667c" + CRLF +
-            "To: <sip:33@10.2.0.110>" + CRLF +
-            "Contact: <sip:a@10.2.19.102:58179;ob>" + CRLF +
-            "Call-ID: 6410bc5eb6724efd8717831ac2af5c35" + CRLF +
-            "CSeq: 9941 INVITE" + CRLF +
-            "Allow: PRACK, INVITE, ACK, BYE, CANCEL, UPDATE, INFO, SUBSCRIBE, NOTIFY, REFER, MESSAGE, OPTIONS" + CRLF +
-            "Supported: replaces, 100rel, timer, norefersub" + CRLF +
-            "Session-Expires: 1800" + CRLF +
-            "Min-SE: 90" + CRLF +
-            "User-Agent: MicroSIP/3.19.8" + CRLF +
-            "Content-Type: application/sdp" + CRLF +
-            "Content-Length:   720" + CRLF +
-            "" + CRLF +
-            "v=0" + CRLF +
-            "o=- 3784977145 3784977145 IN IP4 10.2.19.102" + CRLF +
-            "s=pjmedia" + CRLF +
-            "b=AS:84" + CRLF +
-            "t=0 0" + CRLF +
-            "a=X-nat:0" + CRLF +
-            "m=audio 4000 RTP/AVP 8 0 101" + CRLF +
-            "c=IN IP4 10.2.19.102" + CRLF +
-            "b=TIAS:64000" + CRLF +
-            "a=rtcp:4001 IN IP4 10.2.19.102" + CRLF +
-            "a=sendrecv" + CRLF +
-            "a=rtpmap:8 PCMA/8000" + CRLF +
-            "a=rtpmap:0 PCMU/8000" + CRLF +
-            "a=rtpmap:101 telephone-event/8000" + CRLF +
-            "a=fmtp:101 0-16" + CRLF +
-            "a=ssrc:370289018 cname:089912e5446c1847" + CRLF +
-            "a=crypto:1 AES_256_CM_HMAC_SHA1_80 inline:i/aQZXuTQXF8NcIPG/8ClKLXjzJZiZkFqNerJJaWtX9ShjuamMQgFocXUEkWCQ==" + CRLF +
-            "a=crypto:2 AES_256_CM_HMAC_SHA1_32 inline:WEXYOzOomH16+KpVRc8RKHkGUEW6DdvYHWSFKePVy9RzC5DB2Ciw+4t9huV8KA==" + CRLF +
-            "a=crypto:3 AES_CM_128_HMAC_SHA1_80 inline:6wGxadTFLGO9iKPSC8XfRQsOFDRFgJdmpBfdWp9r" + CRLF +
-            "a=crypto:4 AES_CM_128_HMAC_SHA1_32 inline:SdihJallj5frjwWc5yeXbMZlJSLlS+o2bkH3Jsle"
-            ;
+                """
+                INVITE sip:33@10.2.0.110:5061;transport=tls SIP/2.0
+                Via: SIP/2.0/TLS 10.2.19.102:58179;rport;branch=z9hG4bKPj9893426a070f4c26ab494ceb746836a6
+                Max-Forwards: 70
+                From: <sip:a@10.2.0.110>;tag=b0d60b9dda9043818dea1f0e8ff9667c
+                To: <sip:33@10.2.0.110>
+                Contact: <sip:a@10.2.19.102:58179;ob>
+                Call-ID: 6410bc5eb6724efd8717831ac2af5c35
+                CSeq: 9941 INVITE
+                Allow: PRACK, INVITE, ACK, BYE, CANCEL, UPDATE, INFO, SUBSCRIBE, NOTIFY, REFER, MESSAGE, OPTIONS
+                Supported: replaces, 100rel, timer, norefersub
+                Session-Expires: 1800
+                Min-SE: 90
+                User-Agent: MicroSIP/3.19.8
+                Content-Type: application/sdp
+                Content-Length:   720
+
+                v=0
+                o=- 3784977145 3784977145 IN IP4 10.2.19.102
+                s=pjmedia
+                b=AS:84
+                t=0 0
+                a=X-nat:0
+                m=audio 4000 RTP/AVP 8 0 101
+                c=IN IP4 10.2.19.102
+                b=TIAS:64000
+                a=rtcp:4001 IN IP4 10.2.19.102
+                a=sendrecv
+                a=rtpmap:8 PCMA/8000
+                a=rtpmap:0 PCMU/8000
+                a=rtpmap:101 telephone-event/8000
+                a=fmtp:101 0-16
+                a=ssrc:370289018 cname:089912e5446c1847
+                a=crypto:1 AES_256_CM_HMAC_SHA1_80 inline:i/aQZXuTQXF8NcIPG/8ClKLXjzJZiZkFqNerJJaWtX9ShjuamMQgFocXUEkWCQ==
+                a=crypto:2 AES_256_CM_HMAC_SHA1_32 inline:WEXYOzOomH16+KpVRc8RKHkGUEW6DdvYHWSFKePVy9RzC5DB2Ciw+4t9huV8KA==
+                a=crypto:3 AES_CM_128_HMAC_SHA1_80 inline:6wGxadTFLGO9iKPSC8XfRQsOFDRFgJdmpBfdWp9r
+                a=crypto:4 AES_CM_128_HMAC_SHA1_32 inline:SdihJallj5frjwWc5yeXbMZlJSLlS+o2bkH3Jsle
+                """.ReplaceLineEndings(CRLF);
 
             SIPMessageBuffer sipMessageBuffer = SIPMessageBuffer.ParseSIPMessage(Encoding.UTF8.GetBytes(sipMsg), null, null);
             Assert.True(sipMessageBuffer != null, "The SIP message not parsed correctly.");

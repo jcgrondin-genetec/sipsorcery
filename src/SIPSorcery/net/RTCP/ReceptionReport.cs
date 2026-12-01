@@ -33,7 +33,7 @@
 //-----------------------------------------------------------------------------
 
 using System;
-using SIPSorcery.Sys;
+using System.Buffers.Binary;
 
 namespace SIPSorcery.Net
 {
@@ -113,26 +113,13 @@ namespace SIPSorcery.Net
 
         public ReceptionReportSample(byte[] packet)
         {
-            if (BitConverter.IsLittleEndian)
-            {
-                SSRC = NetConvert.DoReverseEndian(BitConverter.ToUInt32(packet, 0));
-                FractionLost = packet[4];
-                PacketsLost = NetConvert.DoReverseEndian(BitConverter.ToInt32(new byte[] { 0x00, packet[5], packet[6], packet[7] }, 0));
-                ExtendedHighestSequenceNumber = NetConvert.DoReverseEndian(BitConverter.ToUInt32(packet, 8));
-                Jitter = NetConvert.DoReverseEndian(BitConverter.ToUInt32(packet, 12));
-                LastSenderReportTimestamp = NetConvert.DoReverseEndian(BitConverter.ToUInt32(packet, 16));
-                DelaySinceLastSenderReport = NetConvert.DoReverseEndian(BitConverter.ToUInt32(packet, 20));
-            }
-            else
-            {
-                SSRC = BitConverter.ToUInt32(packet, 4);
-                FractionLost = packet[4];
-                PacketsLost = BitConverter.ToInt32(new byte[] { 0x00, packet[5], packet[6], packet[7] }, 0);
-                ExtendedHighestSequenceNumber = BitConverter.ToUInt32(packet, 8);
-                Jitter = BitConverter.ToUInt32(packet, 12);
-                LastSenderReportTimestamp = BitConverter.ToUInt32(packet, 16);
-                DelaySinceLastSenderReport = BitConverter.ToUInt32(packet, 20);
-            }
+            SSRC = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(0));
+            FractionLost = packet[4];
+            PacketsLost = BinaryPrimitives.ReadInt32BigEndian(new ReadOnlySpan<byte>(new byte[] { 0x00, packet[5], packet[6], packet[7] }));
+            ExtendedHighestSequenceNumber = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(8));
+            Jitter = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(12));
+            LastSenderReportTimestamp = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(16));
+            DelaySinceLastSenderReport = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(20));
         }
 
         /// <summary>
@@ -143,26 +130,15 @@ namespace SIPSorcery.Net
         {
             byte[] payload = new byte[24];
 
-            if (BitConverter.IsLittleEndian)
-            {
-                Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(SSRC)), 0, payload, 0, 4);
-                payload[4] = FractionLost;
-                Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(PacketsLost)), 1, payload, 5, 3);
-                Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(ExtendedHighestSequenceNumber)), 0, payload, 8, 4);
-                Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(Jitter)), 0, payload, 12, 4);
-                Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(LastSenderReportTimestamp)), 0, payload, 16, 4);
-                Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(DelaySinceLastSenderReport)), 0, payload, 20, 4);
-            }
-            else
-            {
-                Buffer.BlockCopy(BitConverter.GetBytes(SSRC), 0, payload, 0, 4);
-                payload[4] = FractionLost;
-                Buffer.BlockCopy(BitConverter.GetBytes(PacketsLost), 1, payload, 5, 3);
-                Buffer.BlockCopy(BitConverter.GetBytes(ExtendedHighestSequenceNumber), 0, payload, 8, 4);
-                Buffer.BlockCopy(BitConverter.GetBytes(Jitter), 0, payload, 12, 4);
-                Buffer.BlockCopy(BitConverter.GetBytes(LastSenderReportTimestamp), 0, payload, 16, 4);
-                Buffer.BlockCopy(BitConverter.GetBytes(DelaySinceLastSenderReport), 0, payload, 20, 4);
-            }
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(0), SSRC);
+            payload[4] = FractionLost;
+            var packetsLostBuf = new byte[4];
+            BinaryPrimitives.WriteInt32BigEndian(packetsLostBuf, PacketsLost);
+            Buffer.BlockCopy(packetsLostBuf, 1, payload, 5, 3);
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(8), ExtendedHighestSequenceNumber);
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(12), Jitter);
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(16), LastSenderReportTimestamp);
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(20), DelaySinceLastSenderReport);
 
             return payload;
         }
@@ -231,6 +207,12 @@ namespace SIPSorcery.Net
         /// relative trans time for prev pkt.
         /// </summary>
         private uint m_transit;
+
+        /// <summary>
+        /// True once m_transit holds a previous packet's transit time that the next packet's
+        /// can be compared with.
+        /// </summary>
+        private bool m_transitSet;
 
         /// <summary>
         /// Estimated jitter.
@@ -331,6 +313,17 @@ namespace SIPSorcery.Net
 
             // Estimating the Interarrival Jitter as defined in RFC3550 Appendix A.8.
             uint transit = arrivalTimestamp - rtpTimestamp;
+
+            if (!m_transitSet)
+            {
+                // There is no previous transit time to take a difference from. The relative
+                // transit time includes the arbitrary offset between the two clocks, so taking a
+                // difference from the initial zero would add a meaningless amount of jitter.
+                m_transit = transit;
+                m_transitSet = true;
+                return;
+            }
+
             int d = (int)(transit - m_transit);
             m_transit = transit;
             if (d < 0)
@@ -340,6 +333,17 @@ namespace SIPSorcery.Net
             m_jitter += (uint)(d - ((m_jitter + 8) >> 4));
 
             //return ready;
+        }
+
+        /// <summary>
+        /// Discards the previous packet's transit time so the next packet does not contribute
+        /// to the jitter estimate. Used when the units of the RTP or arrival timestamps change,
+        /// for example when the remote party switches to a codec with a different RTP clock
+        /// rate. The jitter already estimated is kept.
+        /// </summary>
+        internal void ResetJitterTransit()
+        {
+            m_transitSet = false;
         }
 
         /// <summary>

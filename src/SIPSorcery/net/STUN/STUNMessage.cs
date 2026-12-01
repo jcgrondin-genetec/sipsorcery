@@ -14,6 +14,7 @@
 //-----------------------------------------------------------------------------
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -90,17 +91,44 @@ namespace SIPSorcery.Net
             Attributes.Add(xorAddressAttribute);
         }
 
+        /// <summary>
+        /// Parses a STUN message from the start of a buffer.
+        /// </summary>
+        /// <param name="buffer">The buffer to parse.</param>
+        /// <param name="bufferLength">The number of bytes in the buffer that belong to the message.</param>
+        /// <returns>The parsed message, or null if the buffer cannot hold one.</returns>
+        /// <exception cref="ApplicationException">The buffer is long enough to hold a header but does not
+        /// begin with the two zero bits every STUN message starts with.</exception>
         public static STUNMessage ParseSTUNMessage(byte[] buffer, int bufferLength)
         {
             if (buffer != null && buffer.Length > 0 && buffer.Length >= bufferLength)
             {
                 STUNMessage stunMessage = new STUNMessage();
-                stunMessage._receivedBuffer = buffer.Take(bufferLength).ToArray();
+                stunMessage._receivedBuffer = buffer.AsSpan(0, bufferLength).ToArray();
                 stunMessage.Header = STUNHeader.ParseSTUNHeader(buffer);
+
+                if (stunMessage.Header == null)
+                {
+                    // ParseSTUNHeader returns null for a buffer too short to hold the 20 byte header, and a
+                    // buffer whose first two bits are zero takes that null path rather than the "did not
+                    // begin with 0x00" throw. Dereferencing the null header raised a NullReferenceException
+                    // that callers had no way to tell apart from a bug in this class, and on the TURN over
+                    // TLS read loop it ended the loop for good. Report it the way the TURN server already
+                    // reads this method's result, as a message that could not be parsed.
+                    // See GHSA-6848-qmp4-652w.
+                    return null;
+                }
 
                 if (stunMessage.Header.MessageLength > 0)
                 {
-                    stunMessage.Attributes = STUNAttribute.ParseMessageAttributes(buffer, STUNHeader.STUN_HEADER_LENGTH, bufferLength, stunMessage.Header);
+                    // The header claims there are attributes, so attempt to parse them. ParseMessageAttributes
+                    // returns null (rather than an empty list) when the buffer is too short or malformed to
+                    // contain any attributes. The "?? stunMessage.Attributes" guards against that null: the
+                    // Attributes field is initialised to an empty list when the STUNMessage is constructed, so
+                    // on a null result we fall back to that empty list rather than overwriting it with null.
+                    // This keeps Attributes non-null so the "stunMessage.Attributes.Count" access below (and
+                    // any caller that enumerates Attributes) cannot throw a NullReferenceException.
+                    stunMessage.Attributes = STUNAttribute.ParseMessageAttributes(buffer, STUNHeader.STUN_HEADER_LENGTH, bufferLength, stunMessage.Header) ?? stunMessage.Attributes;
                 }
 
                 if (stunMessage.Attributes.Count > 0 && stunMessage.Attributes.Last().AttributeType == STUNAttributeTypesEnum.FingerPrint)
@@ -108,10 +136,11 @@ namespace SIPSorcery.Net
                     // Check fingerprint.
                     var fingerprintAttribute = stunMessage.Attributes.Last();
 
-                    var input = buffer.Take(bufferLength - STUNAttribute.STUNATTRIBUTE_HEADER_LENGTH - FINGERPRINT_ATTRIBUTE_CRC32_LENGTH).ToArray();
+                    var input = buffer.AsSpan(0, bufferLength - STUNAttribute.STUNATTRIBUTE_HEADER_LENGTH - FINGERPRINT_ATTRIBUTE_CRC32_LENGTH).ToArray();
 
                     uint crc = Crc32.Compute(input) ^ FINGERPRINT_XOR;
-                    byte[] fingerPrint = (BitConverter.IsLittleEndian) ? BitConverter.GetBytes(NetConvert.DoReverseEndian(crc)) : BitConverter.GetBytes(crc);
+                    var fingerPrint = new byte[4];
+                    BinaryPrimitives.WriteUInt32BigEndian(fingerPrint, crc);
 
                     //logger.LogDebug($"STUNMessage supplied fingerprint attribute: {fingerprintAttribute.Value.HexStr()}.");
                     //logger.LogDebug($"STUNMessage calculated fingerprint attribute: {fingerPrint.HexStr()}.");
@@ -150,18 +179,9 @@ namespace SIPSorcery.Net
 
             byte[] buffer = new byte[messageLength];
 
-            if (BitConverter.IsLittleEndian)
-            {
-                Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian((UInt16)Header.MessageType)), 0, buffer, 0, 2);
-                Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(attributesLength)), 0, buffer, 2, 2);
-                Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(STUNHeader.MAGIC_COOKIE)), 0, buffer, 4, 4);
-            }
-            else
-            {
-                Buffer.BlockCopy(BitConverter.GetBytes((UInt16)Header.MessageType), 0, buffer, 0, 2);
-                Buffer.BlockCopy(BitConverter.GetBytes(attributesLength), 0, buffer, 2, 2);
-                Buffer.BlockCopy(BitConverter.GetBytes(STUNHeader.MAGIC_COOKIE), 0, buffer, 4, 4);
-            }
+            BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(0), (UInt16)Header.MessageType);
+            BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(2), attributesLength);
+            BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(4), STUNHeader.MAGIC_COOKIE);
 
             Buffer.BlockCopy(Header.TransactionId, 0, buffer, 8, STUNHeader.TRANSACTION_ID_LENGTH);
 
@@ -190,18 +210,12 @@ namespace SIPSorcery.Net
                 attributesLength += STUNAttribute.STUNATTRIBUTE_HEADER_LENGTH + FINGERPRINT_ATTRIBUTE_CRC32_LENGTH;
                 messageLength += STUNAttribute.STUNATTRIBUTE_HEADER_LENGTH + FINGERPRINT_ATTRIBUTE_CRC32_LENGTH;
 
-                if (BitConverter.IsLittleEndian)
-                {
-                    Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(attributesLength)), 0, buffer, 2, 2);
-                }
-                else
-                {
-                    Buffer.BlockCopy(BitConverter.GetBytes(attributesLength), 0, buffer, 2, 2);
-                }
+                    BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(2), attributesLength);
 
                 var fingerprintAttribute = new STUNAttribute(STUNAttributeTypesEnum.FingerPrint, new byte[FINGERPRINT_ATTRIBUTE_CRC32_LENGTH]);
                 uint crc = Crc32.Compute(buffer) ^ FINGERPRINT_XOR;
-                byte[] fingerPrint = (BitConverter.IsLittleEndian) ? BitConverter.GetBytes(NetConvert.DoReverseEndian(crc)) : BitConverter.GetBytes(crc);
+                var fingerPrint = new byte[4];
+                BinaryPrimitives.WriteUInt32BigEndian(fingerPrint, crc);
                 fingerprintAttribute.Value = fingerPrint;
 
                 Array.Resize(ref buffer, messageLength);
@@ -211,16 +225,33 @@ namespace SIPSorcery.Net
             return buffer;
         }
 
-        public new string ToString()
+        public override string ToString()
         {
-            string messageDescr = "STUN Message: " + Header.MessageType.ToString() + ", length=" + Header.MessageLength;
+            string messageDescr = $"STUN Message: {Header.MessageType.ToString()}, length={Header.MessageLength}";
 
             foreach (STUNAttribute attribute in Attributes)
             {
-                messageDescr += "\n " + attribute.ToString();
+                messageDescr += $"\n {attribute.ToString()}";
             }
 
             return messageDescr;
+        }
+
+        /// <summary>
+        /// Returns the first attribute of the requested type, or <c>null</c> if none is
+        /// present. Plain <c>foreach</c> rather than LINQ so this stays cheap on the hot
+        /// path — STUN messages routinely carry only a handful of attributes.
+        /// </summary>
+        public STUNAttribute GetFirstAttribute(STUNAttributeTypesEnum attributeType)
+        {
+            foreach (var attribute in Attributes)
+            {
+                if (attribute.AttributeType == attributeType)
+                {
+                    return attribute;
+                }
+            }
+            return null;
         }
 
         /// <summary>
@@ -274,14 +305,7 @@ namespace SIPSorcery.Net
                     ? (ushort)(Header.MessageLength - STUNAttribute.STUNATTRIBUTE_HEADER_LENGTH - FINGERPRINT_ATTRIBUTE_CRC32_LENGTH)
                     : Header.MessageLength;
 
-                if (BitConverter.IsLittleEndian)
-                {
-                    Buffer.BlockCopy(BitConverter.GetBytes(NetConvert.DoReverseEndian(length)), 0, _receivedBuffer, 2, 2);
-                }
-                else
-                {
-                    Buffer.BlockCopy(BitConverter.GetBytes(length), 0, _receivedBuffer, 2, 2);
-                }
+                    BinaryPrimitives.WriteUInt16BigEndian(_receivedBuffer.AsSpan(2), length);
 
                 HMACSHA1 hmacSHA = new HMACSHA1(messageIntegrityKey);
                 byte[] calculatedHmac = hmacSHA.ComputeHash(_receivedBuffer, 0, preImageLength);
